@@ -65,7 +65,7 @@ variable "tmpfs_size" {
 }
 # Layer-0 multi-stream (0 published ports, outbound only).
 variable "ur_image" {
-  default = "bringyour/community-provider:latest"
+  default = "bringyour/community-provider:2026.12.26-1135523790"
 }
 variable "ur_jwt_b64" {
   type      = string
@@ -78,7 +78,7 @@ variable "ur_auth_code" {
   default   = ""
 }
 variable "bitping_image" {
-  default = "bitping/bitpingd:latest"
+  default = "bitping/bitpingd:26.10.9-1"
 }
 variable "bitping_email" {
   default = ""

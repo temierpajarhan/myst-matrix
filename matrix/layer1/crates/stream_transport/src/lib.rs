@@ -137,8 +137,8 @@ pub async fn send_blob(
     let connection = endpoint.connect(addr, LAYER1_ALPN).await.map_err(err)?;
     let (mut send, _recv) = connection.open_bi().await.map_err(err)?;
     send.write_all(blob).await.map_err(err)?;
+    // iroh 1.7: finish() is fallible; closing the send side flushes the stream.
     send.finish().map_err(err)?;
-    connection.closed().await;
     Ok(())
 }
 

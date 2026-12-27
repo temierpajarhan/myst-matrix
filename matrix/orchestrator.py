@@ -189,10 +189,11 @@ class Config:
         self.handoff_lead_seconds = int(os.environ.get("HANDOFF_LEAD_SECONDS", "1800"))
         self.allow_free_reg_fallback = os.environ.get("ALLOW_FREE_REG_FALLBACK", "1")
         # Layer-0 multi-stream: URnetwork and Bitping run next to myst (outbound only).
-        self.ur_image = os.environ.get("UR_IMAGE", "bringyour/community-provider:latest")
+        # Pinned tags only: akt sdl validate rejects ":latest" (not reproducible).
+        self.ur_image = os.environ.get("UR_IMAGE", "bringyour/community-provider:2026.12.26-1135523790")
         self.ur_jwt_b64 = os.environ.get("UR_JWT_B64", "").strip()
         self.ur_auth_code = os.environ.get("UR_AUTH_CODE", "").strip()
-        self.bitping_image = os.environ.get("BITPING_IMAGE", "bitping/bitpingd:latest")
+        self.bitping_image = os.environ.get("BITPING_IMAGE", "bitping/bitpingd:26.10.9-1")
         self.bitping_email = os.environ.get("BITPING_EMAIL", "").strip()
         self.bitping_password = os.environ.get("BITPING_PASSWORD", "").strip()
         self.zero_flight = False

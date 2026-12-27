@@ -11,9 +11,8 @@
 //! * the `transform` function drops unstable headers so all replicas agree on
 //!   one response body.
 use candid::{CandidType, Deserialize};
-use ic_cdk::api::management_canister::http_request::{
-    http_request, CanisterHttpRequestArgument, HttpHeader, HttpMethod, HttpResponse, TransformArgs,
-    TransformContext,
+use ic_cdk_management_canister::{
+    HttpMethod, HttpRequest, HttpRequestResult, TransformContext, TransformFunc,
 };
 use std::cell::RefCell;
 use std::time::Duration;
@@ -21,9 +20,11 @@ use std::time::Duration;
 const DEFAULT_TICK_SECONDS: u64 = 4 * 60 * 60;
 /// Small fixed cap: consensus on the body stays cheap and stable.
 const MAX_RESPONSE_BYTES: u64 = 2_048;
-/// HTTPS outcalls are billed on top of the update. 2B cycles is enough for a
-/// small 2 KiB response under pricing v2 and keeps the reservation low.
-const TICK_CYCLES: u128 = 2_000_000_000;
+/// Hard ceiling for one outcall. Under pricing v2 the builder attaches the
+/// computed cost; this budget just refuses anything unexpectedly expensive.
+const MAX_TICK_CYCLES: u128 = 2_000_000_000;
+/// The transform only drops headers, so a tiny instruction estimate is honest.
+const EXPECTED_TRANSFORM_INSTRUCTIONS: u64 = 2_000_000;
 
 #[derive(Clone, Default, CandidType, Deserialize)]
 struct Config {
@@ -135,29 +136,25 @@ async fn tick_inner() -> Result<String, String> {
     if token.is_empty() {
         return Err("tick token is not set".to_string());
     }
-    let body = "{}".to_string();
-    let request = CanisterHttpRequestArgument {
-        url,
-        method: HttpMethod::POST,
-        body: Some(body.into_bytes()),
-        max_response_bytes: Some(MAX_RESPONSE_BYTES),
-        transform: Some(TransformContext::from_name("transform".to_string(), vec![])),
-        headers: vec![
-            HttpHeader {
-                name: "Content-Type".to_string(),
-                value: "application/json".to_string(),
-            },
-            HttpHeader {
-                name: "Authorization".to_string(),
-                value: format!("Bearer {token}"),
-            },
-            HttpHeader {
-                name: "Idempotency-Key".to_string(),
-                value: key,
-            },
-        ],
-    };
-    let (response,) = http_request(request, TICK_CYCLES)
+    let request = HttpRequest::new(url)
+        .with_method(HttpMethod::POST)
+        .with_header("Content-Type", "application/json")
+        .with_header("Authorization", format!("Bearer {token}"))
+        .with_header("Idempotency-Key", key)
+        .with_body(b"{}".to_vec())
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+        .with_expected_transformed_response_bytes(MAX_RESPONSE_BYTES)
+        .with_expected_transform_instructions(EXPECTED_TRANSFORM_INSTRUCTIONS)
+        .with_transform(TransformContext {
+            function: TransformFunc::new(ic_cdk::api::id(), "transform".to_string()),
+            context: Vec::new(),
+        });
+    let cost = request.get_cost();
+    if cost > MAX_TICK_CYCLES {
+        return Err(format!("outcall needs {cost} cycles, above the {MAX_TICK_CYCLES} budget"));
+    }
+    let response = request
+        .send()
         .await
         .map_err(|(code, message)| format!("http_request failed: {code:?} {message}"))?;
     let text = String::from_utf8_lossy(&response.body).trim().to_string();
@@ -169,11 +166,12 @@ async fn tick_inner() -> Result<String, String> {
 }
 
 /// Strip volatile headers so all replicas hash the same response.
+/// Candid shape: `(record { response; context }) -> (record { response })`.
 #[ic_cdk::query]
-fn transform(args: TransformArgs) -> HttpResponse {
-    HttpResponse {
-        status: args.response.status,
+fn transform(response: HttpRequestResult, _context: Vec<u8>) -> HttpRequestResult {
+    HttpRequestResult {
+        status: response.status,
         headers: Vec::new(),
-        body: args.response.body,
+        body: response.body,
     }
 }
