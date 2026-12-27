@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/epoch_crypto",
+    "crates/stream_transport",
+    "crates/cfc_granule",
+    "crates/bridge_cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+biscuit-auth = "7.1"
+blake3 = "1"
+hex = "0.4"
+hkdf = "0.12"
+iroh = "1.7"
+rlnc-simdx = "1.3.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+umbral-pre = "0.11"
+wasmtime = "50"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

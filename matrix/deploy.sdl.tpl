@@ -1,6 +1,8 @@
-# Akash SDL v2.0 template: mystnodes SDK client (no NET_ADMIN, no published ports).
-# TequilAPI is not used by the SDK client and port 4050 is never exposed.
-# Rendered by matrix/orchestrator.py; env values are double-quoted YAML scalars.
+# Akash SDL v2.0 template: multi-stream Layer 0 (myst SDK client + URnetwork + Bitping).
+# No NET_ADMIN and no published ports: every stream works on outbound connections only.
+# Rendered by matrix/orchestrator.py (render_sdl / _render_sdl); env values are
+# double-quoted YAML scalars. Optional streams are injected as whole YAML blocks,
+# so the rendered file is the only artifact that `akt sdl validate` must accept.
 version: "2.0"
 
 services:
@@ -29,6 +31,8 @@ services:
         size: 512Mi
       storage:
         size: 1Gi
+{{URNETWORK_SERVICE}}
+{{BITPING_SERVICE}}
 
 profiles:
   compute:
@@ -40,15 +44,21 @@ profiles:
           size: 512Mi
         storage:
           size: 1Gi
+{{URNETWORK_PROFILE}}
+{{BITPING_PROFILE}}
   placement:
     akash:
       pricing:
         myst-sdk-client:
           denom: uact
           amount: 500
+{{URNETWORK_PRICING}}
+{{BITPING_PRICING}}
 
 deployment:
   myst-sdk-client:
     akash:
       profile: myst-sdk-client
       count: {{COUNT}}
+{{URNETWORK_DEPLOYMENT}}
+{{BITPING_DEPLOYMENT}}

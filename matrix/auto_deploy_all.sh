@@ -62,6 +62,8 @@ log "GitHub owner: $OWNER"
 
 REPO_NAME="${REPO_NAME:-myst-matrix}"
 BRANCH="main"
+REPO_SSH="${REPO_SSH:-git@github.com:$OWNER/$REPO_NAME.git}"
+REPO_HTTPS="https://github.com/$OWNER/$REPO_NAME.git"
 
 # ---------- 3. git repo + clean commit ----------
 if [ ! -d .git ]; then
@@ -89,12 +91,26 @@ if git ls-files --cached | grep -Eq '(^|/)(\.env$|seed\.txt$|.*\.age$|.*\.tfstat
 fi
 
 # ---------- 4. remote + push ----------
+# Prefer SSH when the key already works: git@github.com:$OWNER/$REPO_NAME.git
+REMOTE_URL="${REMOTE_URL:-}"
+if [ -z "$REMOTE_URL" ]; then
+  if [ "${USE_SSH_REMOTE:-1}" = "1" ] \
+      && ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new git@github.com 2>&1 \
+        | grep -q "successfully authenticated"; then
+    REMOTE_URL="$REPO_SSH"
+  else
+    REMOTE_URL="$REPO_HTTPS"
+  fi
+fi
+log "remote: $REMOTE_URL"
+
 if ! git remote get-url origin >/dev/null 2>&1; then
   if gh repo view "$OWNER/$REPO_NAME" >/dev/null 2>&1; then
-    git remote add origin "https://github.com/$OWNER/$REPO_NAME.git"
+    git remote add origin "$REMOTE_URL"
   else
     log "creating private repo $OWNER/$REPO_NAME"
-    gh repo create "$OWNER/$REPO_NAME" --private --source . --remote origin
+    gh repo create "$OWNER/$REPO_NAME" --private --source . --remote origin \
+      || die "could not create $OWNER/$REPO_NAME; create an empty private repo, then rerun"
   fi
 fi
 git push -u origin "$BRANCH"
@@ -112,10 +128,18 @@ set_secret() {
 [ -n "${STATE_KEY:-}" ] || die "STATE_KEY is missing in ~/.env"
 set_secret STATE_KEY "${STATE_KEY:-}"
 set_secret GEMINI_API_KEY "${GEMINI_API_KEY:-}"
+set_secret CLOUDFLARE_API_TOKEN "${CLOUDFLARE_API_TOKEN:-}"
+set_secret CLOUDFLARE_ACCOUNT_ID "${CLOUDFLARE_ACCOUNT_ID:-}"
 set_secret MYST_SDK_TOKEN "${MYST_SDK_TOKEN:-}"
 set_secret AKASH_API_KEY "${AKASH_API_KEY:-}"
 
 # ---------- 6. wait for matrix-ci ----------
+# layer1-ci runs only when matrix/layer1 changed; report it when present.
+for _wf in matrix-ci meta-actor-ci reagents-ci layer1-ci; do
+  log "workflow $wf: $(gh run list --workflow=$_wf.yml --branch "$BRANCH" --limit 1 \
+        --json status,conclusion -q '.[0] | "\(.status)/\(.conclusion)"' 2>/dev/null || echo 'no runs yet')"
+done
+
 log "waiting for matrix-ci workflow on $BRANCH"
 sleep 5
 RUN_ID=""

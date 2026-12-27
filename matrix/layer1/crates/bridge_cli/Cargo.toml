@@ -1,0 +1,17 @@
+[package]
+name = "bridge_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "layer1-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+cfc_granule = { path = "../cfc_granule" }
+epoch_crypto = { path = "../epoch_crypto" }
+serde_json.workspace = true
+stream_transport = { path = "../stream_transport" }

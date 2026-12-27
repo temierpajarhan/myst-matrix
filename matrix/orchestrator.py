@@ -65,6 +65,41 @@ def load_env_file(path: str) -> None:
         pass
 
 
+def layer1_binary() -> str:
+    """Path to the optional Rust Layer 1 bridge (cargo --release --bin layer1-bridge)."""
+    return os.environ.get("LAYER1_BRIDGE") or os.path.join(HERE, "layer1", "target", "release", "layer1-bridge")
+
+
+def layer1_available() -> bool:
+    path = layer1_binary()
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def layer1_call(op: str, timeout: int = 30, **kwargs):
+    """Soft bridge to the Layer 1 binary. Returns None (never raises) if absent."""
+    if not layer1_available():
+        return None
+    cmd = [layer1_binary(), "--op", op]
+    for key, value in kwargs.items():
+        cmd += ["--" + str(key).replace("_", "-"), str(value)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        log_event("layer1_bridge_error", op=op, error=str(exc)[:200])
+        return None
+    payload = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        log_event("layer1_bridge_failed", op=op, code=proc.returncode,
+                  error=(payload or proc.stderr or "")[:300])
+        return None
+    try:
+        data = json.loads(payload or "{}")
+    except ValueError:
+        log_event("layer1_bridge_bad_json", op=op, raw=payload[:200])
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def log_event(event: str, **fields) -> None:
     payload = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event}
     payload.update(fields)
@@ -106,6 +141,10 @@ class Config:
         self.state_push_url_template = os.environ.get("STATE_PUSH_URL", "")
         self.rpc_proxy = os.environ.get("RPC_PROXY", "")
         self.rpc_proxy_ca_cert = os.environ.get("RPC_PROXY_CA_CERT", "")
+        self.meta_actor_url = os.environ.get("META_ACTOR_URL", "").strip().rstrip("/")
+        self.actor_auth_token = os.environ.get("ACTOR_AUTH_TOKEN", "").strip()
+        if not self.rpc_proxy and self.meta_actor_url:
+            self.rpc_proxy = self.meta_actor_url + "/rpc"
         self.mmn_api_key = os.environ.get("MMN_API_KEY", "")
         self.webdav_user = os.environ.get("WEBDAV_USER", "")
         self.webdav_pass = os.environ.get("WEBDAV_PASS", "")
@@ -149,6 +188,13 @@ class Config:
         self.trial_ttl = int(os.environ.get("TRIAL_TTL_SECONDS", "79200"))
         self.handoff_lead_seconds = int(os.environ.get("HANDOFF_LEAD_SECONDS", "1800"))
         self.allow_free_reg_fallback = os.environ.get("ALLOW_FREE_REG_FALLBACK", "1")
+        # Layer-0 multi-stream: URnetwork and Bitping run next to myst (outbound only).
+        self.ur_image = os.environ.get("UR_IMAGE", "bringyour/community-provider:latest")
+        self.ur_jwt_b64 = os.environ.get("UR_JWT_B64", "").strip()
+        self.ur_auth_code = os.environ.get("UR_AUTH_CODE", "").strip()
+        self.bitping_image = os.environ.get("BITPING_IMAGE", "bitping/bitpingd:latest")
+        self.bitping_email = os.environ.get("BITPING_EMAIL", "").strip()
+        self.bitping_password = os.environ.get("BITPING_PASSWORD", "").strip()
         self.zero_flight = False
         self.dry_run = dry_run
         try:
@@ -280,6 +326,93 @@ API_GET_PY = (
 )
 
 
+def _procs_json(proc):
+    data = parse_last_json((proc.stdout or "") if proc is not None else "")
+    return data if isinstance(data, dict) else {}
+
+
+PROCS_PY = (
+    "import glob, json\n"
+    "found = {'myst': False, 'urnetwork': False, 'bitping': False}\n"
+    "for path in glob.glob('/proc/[0-9]*/cmdline'):\n"
+    "    try:\n"
+    "        raw = open(path, 'rb').read().decode('utf-8', 'replace').lower()\n"
+    "    except Exception:\n"
+    "        continue\n"
+    "    if not raw:\n"
+    "        continue\n"
+    "    if 'urnetwork' in raw or 'bringyour' in raw:\n"
+    "        found['urnetwork'] = True\n"
+    "    if 'bitping' in raw:\n"
+    "        found['bitping'] = True\n"
+    "    if 'myst' in raw:\n"
+    "        found['myst'] = True\n"
+    "print(json.dumps(found))\n"
+)
+
+
+def _yaml_dq(value) -> str:
+    return '"' + _yaml_dq_inner(value) + '"'
+
+
+def _sdl_stream_blocks(cfg: "Config", redact: bool = False) -> dict:
+    """YAML blocks for the optional Layer-0 streams (0 ports, no NET_ADMIN).
+
+    Empty string means the stream is disabled and the block disappears.
+    """
+    blocks = {key: "" for key in ("URNETWORK_SERVICE", "BITPING_SERVICE", "URNETWORK_PROFILE",
+                                 "BITPING_PROFILE", "URNETWORK_PRICING", "BITPING_PRICING",
+                                 "URNETWORK_DEPLOYMENT", "BITPING_DEPLOYMENT")}
+
+    def maybe_secret(name: str, value: str) -> str:
+        if redact and value:
+            return f"REDACTED_{name}_{len(value)}_CHARS"
+        return value
+
+    if cfg.ur_jwt_b64 or cfg.ur_auth_code:
+        jwt = maybe_secret("UR_JWT_B64", cfg.ur_jwt_b64)
+        code = maybe_secret("UR_AUTH_CODE", cfg.ur_auth_code)
+        blocks["URNETWORK_SERVICE"] = (
+            "  urnetwork:\n"
+            f"    image: {_yaml_dq(cfg.ur_image)}\n"
+            "    env:\n"
+            f"      - {_yaml_dq('UR_JWT_B64=' + jwt)}\n"
+            f"      - {_yaml_dq('UR_AUTH_CODE=' + code)}\n"
+            "      - \"UR_VERBOSITY=1\"\n"
+            "    resources:\n"
+            "      cpu:\n        units: 0.3\n"
+            "      memory:\n        size: 512Mi\n"
+            "      storage:\n        size: 256Mi\n")
+        blocks["URNETWORK_PROFILE"] = (
+            "    urnetwork:\n      resources:\n        cpu:\n          units: 0.3\n"
+            "        memory:\n          size: 512Mi\n"
+            "        storage:\n          size: 256Mi\n")
+        blocks["URNETWORK_PRICING"] = "        urnetwork:\n          denom: uact\n          amount: 250\n"
+        blocks["URNETWORK_DEPLOYMENT"] = ("  urnetwork:\n    akash:\n      profile: urnetwork\n"
+                                          "      count: 1\n")
+    if cfg.bitping_email and cfg.bitping_password:
+        email = maybe_secret("BITPING_EMAIL", cfg.bitping_email)
+        password = maybe_secret("BITPING_PASSWORD", cfg.bitping_password)
+        blocks["BITPING_SERVICE"] = (
+            "  bitping:\n"
+            f"    image: {_yaml_dq(cfg.bitping_image)}\n"
+            "    env:\n"
+            f"      - {_yaml_dq('BITPING_EMAIL=' + email)}\n"
+            f"      - {_yaml_dq('BITPING_PASSWORD=' + password)}\n"
+            "    resources:\n"
+            "      cpu:\n        units: 0.2\n"
+            "      memory:\n        size: 512Mi\n"
+            "      storage:\n        size: 256Mi\n")
+        blocks["BITPING_PROFILE"] = (
+            "    bitping:\n      resources:\n        cpu:\n          units: 0.2\n"
+            "        memory:\n          size: 512Mi\n"
+            "        storage:\n          size: 256Mi\n")
+        blocks["BITPING_PRICING"] = "        bitping:\n          denom: uact\n          amount: 250\n"
+        blocks["BITPING_DEPLOYMENT"] = ("  bitping:\n    akash:\n      profile: bitping\n"
+                                        "      count: 1\n")
+    return blocks
+
+
 def parse_last_json(text: str):
     for line in reversed((text or "").strip().splitlines()):
         line = line.strip()
@@ -323,6 +456,10 @@ class Driver:
 
     def logs(self, node_id: str, lines: int = 120) -> str:
         raise NotImplementedError
+
+    def stream_procs(self, node_id: str) -> dict:
+        """Map of Layer-0 streams running inside the target: myst/urnetwork/bitping."""
+        return {}
 
     def api_get(self, node_id: str, path: str):
         if not self.has_tequilapi:
@@ -436,6 +573,11 @@ class DockerDriver(Driver):
         proc = self._docker(["logs", "--tail", str(lines), self._name(node_id)], timeout=30, check=False)
         return (proc.stdout or "") + (proc.stderr or "")
 
+    def stream_procs(self, node_id: str) -> dict:
+        proc = self._docker(["exec", self._name(node_id), "python3", "-c", PROCS_PY],
+                            timeout=45, check=False)
+        return _procs_json(proc)
+
 
 class OracleDriver(Driver):
     """Oracle Always Free ARM64 via OpenTofu + SSH (docker inside the VM)."""
@@ -511,6 +653,12 @@ class OracleDriver(Driver):
             "rpc_proxy_ca_cert": self.cfg.rpc_proxy_ca_cert,
             "mmn_api_key": self.cfg.mmn_api_key,
             "allow_free_reg_fallback": self.cfg.allow_free_reg_fallback,
+            "ur_image": self.cfg.ur_image,
+            "ur_jwt_b64": self.cfg.ur_jwt_b64,
+            "ur_auth_code": self.cfg.ur_auth_code,
+            "bitping_image": self.cfg.bitping_image,
+            "bitping_email": self.cfg.bitping_email,
+            "bitping_password": self.cfg.bitping_password,
             "webdav_user": self.cfg.webdav_user,
             "webdav_pass": self.cfg.webdav_pass,
             "ssh_public_key": self.cfg.oracle_ssh_public_key,
@@ -598,6 +746,28 @@ class OracleDriver(Driver):
         proc = self._ssh(node_id, f"docker logs --tail {int(lines)} myst-mutator", timeout=30)
         return (proc.stdout or "") + (proc.stderr or "")
 
+    def stream_procs(self, node_id: str) -> dict:
+        host = self._host(node_id)
+        command = (
+            "for c in myst-mutator urnetwork bitpingd; do "
+            "printf '%s=' \"$c\"; "
+            "docker inspect -f '{{.State.Running}}' \"$c\" 2>/dev/null || echo false; done"
+        )
+        proc = self._ssh(node_id, command, timeout=45)
+        out = {}
+        for line in (proc.stdout or "").splitlines():
+            if "=" not in line:
+                continue
+            name, _, value = line.partition("=")
+            running = value.strip() == "true"
+            if name == "myst-mutator":
+                out["myst"] = running
+            elif name == "urnetwork":
+                out["urnetwork"] = running
+            elif name == "bitpingd":
+                out["bitping"] = running
+        return out
+
 
 class AkashDriver(Driver):
     """Akash SDK client via akt + lease-shell (no TequilAPI, no NET_ADMIN)."""
@@ -644,6 +814,8 @@ class AkashDriver(Driver):
             "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
             "RPC_PROXY": self.cfg.rpc_proxy,
             "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "META_ACTOR_URL": self.cfg.meta_actor_url,
+            "ACTOR_AUTH_TOKEN": self.cfg.actor_auth_token,
             "MESH_NAME": self.cfg.mesh_name,
             "BACKUP_INTERVAL": self.cfg.backup_interval,
             "COUNT": "1",
@@ -652,6 +824,8 @@ class AkashDriver(Driver):
         mapping["COUNT"] = "1"
         for key, value in mapping.items():
             template = template.replace("{{" + key + "}}", str(value))
+        for key, block in _sdl_stream_blocks(self.cfg).items():
+            template = template.replace("{{" + key + "}}", block)
         if not self.cfg.sdk_image:
             raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
         os.makedirs(self.workdir, exist_ok=True)
@@ -813,7 +987,7 @@ class AkashConsoleDriver(Driver):
     scheme = "akash-console"
     has_tequilapi = False
     probe_after_deploy = True
-    SECRET_ENV = ("MYST_SDK_TOKEN", "STATE_KEY")
+    SECRET_ENV = ("MYST_SDK_TOKEN", "STATE_KEY", "UR_JWT_B64", "UR_AUTH_CODE", "BITPING_PASSWORD")
 
     def __init__(self, target: str, cfg: Config):
         super().__init__(target, cfg)
@@ -915,6 +1089,8 @@ class AkashConsoleDriver(Driver):
             "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
             "RPC_PROXY": self.cfg.rpc_proxy,
             "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "META_ACTOR_URL": self.cfg.meta_actor_url,
+            "ACTOR_AUTH_TOKEN": self.cfg.actor_auth_token,
             "MESH_NAME": self.cfg.mesh_name,
             "BACKUP_INTERVAL": self.cfg.backup_interval,
             "COUNT": "1",
@@ -924,6 +1100,8 @@ class AkashConsoleDriver(Driver):
             if redact and key in self.SECRET_ENV:
                 text = f"REDACTED_{key}_{len(text)}_CHARS"
             template = template.replace("{{" + key + "}}", _yaml_dq_inner(text))
+        for key, block in _sdl_stream_blocks(self.cfg, redact=redact).items():
+            template = template.replace("{{" + key + "}}", block)
         return template
 
     # ----- deployments -----
@@ -1221,6 +1399,10 @@ class AkashConsoleDriver(Driver):
     def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
         raise DriverError("akash-console driver has no exec; uses Console API only")
 
+    def stream_procs(self, node_id: str) -> dict:
+        # Managed deployment: Console reports the deployment, not inner processes.
+        return {}
+
     def logs(self, node_id: str, lines: int = 120) -> str:
         record = self._read_record(self._lease_path(node_id))
         info = {"driver": self.scheme, "lease": record}
@@ -1251,6 +1433,7 @@ class Slot:
         self.degraded_since = None
         self.failures = 0
         self.lease_expiry = 0.0
+        self.streams = {}
 
     def to_dict(self):
         return self.__dict__.copy()
@@ -1311,12 +1494,20 @@ class Orchestrator:
             "STATE_PUSH_URL": slot_url(self.cfg.state_push_url_template, node_id),
             "RPC_PROXY": self.cfg.rpc_proxy,
             "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "META_ACTOR_URL": self.cfg.meta_actor_url,
+            "ACTOR_AUTH_TOKEN": self.cfg.actor_auth_token,
             "MMN_API_KEY": self.cfg.mmn_api_key,
             "WEBDAV_USER": self.cfg.webdav_user,
             "WEBDAV_PASS": self.cfg.webdav_pass,
             "BACKUP_INTERVAL": self.cfg.backup_interval,
             "MESH_NAME": self.cfg.mesh_name,
             "ALLOW_FREE_REG_FALLBACK": self.cfg.allow_free_reg_fallback,
+            "UR_IMAGE": self.cfg.ur_image,
+            "UR_JWT_B64": self.cfg.ur_jwt_b64,
+            "UR_AUTH_CODE": self.cfg.ur_auth_code,
+            "BITPING_IMAGE": self.cfg.bitping_image,
+            "BITPING_EMAIL": self.cfg.bitping_email,
+            "BITPING_PASSWORD": self.cfg.bitping_password,
         }
 
     def _reserve_target(self, slot: Slot):
@@ -1597,6 +1788,38 @@ class Orchestrator:
             return False
 
     # ----- monitoring -----
+    def active_streams(self) -> list:
+        names = ["myst"]
+        if self.cfg.ur_jwt_b64 or self.cfg.ur_auth_code:
+            names.append("urnetwork")
+        if self.cfg.bitping_email and self.cfg.bitping_password:
+            names.append("bitping")
+        return names
+
+    def stream_health(self, slot: Slot, drv, running: bool, quality: int) -> dict:
+        """Per-stream health: myst, urnetwork, bitping are tracked separately."""
+        procs = {}
+        if drv is not None and running:
+            try:
+                procs = drv.stream_procs(slot.node_id) or {}
+            except Exception as exc:
+                log_event("stream_probe_error", node_id=slot.node_id, error=str(exc)[:200])
+        out = {}
+        for name in self.active_streams():
+            if not running:
+                out[name] = "down"
+            elif name == "myst":
+                out[name] = "ok" if (not drv.has_tequilapi or quality) else "degraded"
+            elif name in procs:
+                out[name] = "ok" if procs.get(name) else "down"
+            else:
+                out[name] = "unknown"
+        # Optional micro-CPU decision from the Layer 1 granule (soft fallback).
+        cfc = layer1_call("cfc", rtt=300, loss=0, rpc_ok=1, nat=1, quality=quality)
+        if cfc and cfc.get("ok"):
+            out["cfc"] = cfc.get("decision")
+        return out
+
     def poll_slot(self, slot: Slot):
         if not slot.target:
             for target in self.cfg.targets:
@@ -1633,7 +1856,10 @@ class Orchestrator:
         except Exception as exc:
             log_event("poll_error", node_id=slot.node_id, target=slot.target, error=str(exc)[:300])
             quality = 0
+        streams = self.stream_health(slot, drv, running, quality)
+        slot.streams = streams
         log_event("poll", node_id=slot.node_id, target=slot.target, running=running, quality=quality,
+                  streams=streams,
                   health=health, nat=nat, beneficiary_status=beneficiary,
                   services=services if isinstance(services, list) else services,
                   lock_ttl=self.locks.ttl_remaining(slot.node_id))

@@ -63,6 +63,31 @@ variable "backup_interval" {
 variable "tmpfs_size" {
   default = "64m"
 }
+# Layer-0 multi-stream (0 published ports, outbound only).
+variable "ur_image" {
+  default = "bringyour/community-provider:latest"
+}
+variable "ur_jwt_b64" {
+  type      = string
+  sensitive = true
+  default   = ""
+}
+variable "ur_auth_code" {
+  type      = string
+  sensitive = true
+  default   = ""
+}
+variable "bitping_image" {
+  default = "bitping/bitpingd:latest"
+}
+variable "bitping_email" {
+  default = ""
+}
+variable "bitping_password" {
+  type      = string
+  sensitive = true
+  default   = ""
+}
 variable "admin_cidr" {
   description = "Source CIDR allowed to reach SSH (encrypted management only). Restrict to your IP."
   default     = "0.0.0.0/0"
@@ -114,6 +139,12 @@ resource "oci_core_instance" "myst_node" {
       mesh_name         = var.mesh_name
       backup_interval   = var.backup_interval
       tmpfs_size        = var.tmpfs_size
+      ur_image          = var.ur_image
+      ur_jwt_b64        = var.ur_jwt_b64
+      ur_auth_code      = var.ur_auth_code
+      bitping_image     = var.bitping_image
+      bitping_email     = var.bitping_email
+      bitping_password  = var.bitping_password
     }))
   }
 }

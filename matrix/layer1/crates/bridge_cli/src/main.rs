@@ -1,0 +1,193 @@
+//! JSON bridge between `matrix/orchestrator.py` and the Layer 1 crates.
+//!
+//! Every command prints one JSON object on stdout. The Python side treats a
+//! missing binary or a non-zero exit as "not available" and keeps going.
+//!
+//!   layer1-bridge --op rlnc    --file bundle.bin --k 8 --loss 30
+//!   layer1-bridge --op biscuit --node-id node-01 --gen 8 --ttl 600
+//!   layer1-bridge --op umbral  --file bundle.bin
+//!   layer1-bridge --op cfc     --rtt 120 --loss 3 --rpc-ok 1 --nat 0.9 --quality 1
+//!   layer1-bridge --op all
+
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use cfc_granule::Decision;
+use epoch_crypto::{blind_grant, EpochId, RevocationRegistry, SlotAuthority};
+use serde_json::json;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(item) = iter.next() {
+        if item == name {
+            return iter.next().cloned();
+        }
+        if let Some(rest) = item.strip_prefix(&format!("{name}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn arg_f32(args: &[String], name: &str, default: f32) -> f32 {
+    arg(args, name)
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(default)
+}
+
+fn arg_usize(args: &[String], name: &str, default: usize) -> usize {
+    arg(args, name)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn arg_u64(args: &[String], name: &str, default: u64) -> u64 {
+    arg(args, name)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn payload(args: &[String]) -> Result<Vec<u8>> {
+    match arg(args, "--file") {
+        Some(path) => std::fs::read(&path).with_context(|| format!("read {path}")),
+        None => Ok(b"layer1-bridge default payload / state-bundle v1".to_vec()),
+    }
+}
+
+fn op_rlnc(args: &[String]) -> Result<serde_json::Value> {
+    let data = payload(args)?;
+    let k = arg_usize(args, "--k", 8).max(1);
+    let loss = arg_u64(args, "--loss", 30) as u32;
+    let (packets, k, symbol_len) = stream_transport::encode_generation(&data, k, k * 2, 42)
+        .map_err(|e| anyhow!(e))?;
+    let sent = packets.len();
+    let kept = stream_transport::drop_packets(packets, loss, k);
+    let kept_len = kept.len();
+    let decoded = stream_transport::decode_generation(kept, k, symbol_len, data.len())
+        .map_err(|e| anyhow!(e))?;
+    let ok = decoded == data;
+    if !ok {
+        return Err(anyhow!("rlnc roundtrip mismatch"));
+    }
+    Ok(json!({
+        "ok": true,
+        "k": k,
+        "symbol_bytes": symbol_len,
+        "packets_sent": sent,
+        "packets_kept": kept_len,
+        "loss_pct": loss,
+        "bytes": data.len(),
+        "digest": hex_digest(&data),
+    }))
+}
+
+fn hex_digest(data: &[u8]) -> String {
+    let epoch = EpochId::new("bridge", 0, data);
+    epoch.hex_digest()
+}
+
+fn op_biscuit(args: &[String]) -> Result<serde_json::Value> {
+    let node_id = arg(args, "--node-id").unwrap_or_else(|| "node-01".to_string());
+    let gen = arg_u64(args, "--gen", 8);
+    let ttl = arg_u64(args, "--ttl", 600);
+    let now = arg_u64(args, "--now", 1_000);
+
+    let authority = SlotAuthority::new();
+    let token = authority
+        .issue(&node_id, gen, ttl, now)
+        .map_err(|e| anyhow!(e))?;
+    let narrowed = authority
+        .attenuate(&token, "tick")
+        .map_err(|e| anyhow!(e))?;
+    let registry = RevocationRegistry::new();
+    authority
+        .verify(&narrowed, &node_id, gen, now + 1, &registry)
+        .map_err(|e| anyhow!(e))?;
+    let other_slot_denied = authority
+        .verify(&narrowed, &node_id, gen + 1, now + 1, &registry)
+        .is_err();
+    if !other_slot_denied {
+        return Err(anyhow!("biscuit token accepted a foreign generation"));
+    }
+    let mut revoked = RevocationRegistry::new();
+    revoked.revoke(gen);
+    let revoked_rejected = authority
+        .verify(&narrowed, &node_id, gen, now + 1, &revoked)
+        .is_err();
+    if !revoked_rejected {
+        return Err(anyhow!("revoked slot was accepted"));
+    }
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id,
+        "gen": gen,
+        "ttl": ttl,
+        "token_b64": base64::engine::general_purpose::STANDARD.encode(&token),
+        "attenuated_b64": base64::engine::general_purpose::STANDARD.encode(&narrowed),
+        "token_bytes": token.len(),
+        "attenuated_bytes": narrowed.len(),
+        "foreign_gen_rejected": other_slot_denied,
+        "revoked_rejected": revoked_rejected,
+    }))
+}
+
+fn op_umbral(args: &[String]) -> Result<serde_json::Value> {
+    let data = payload(args)?;
+    let threshold = arg_usize(args, "--threshold", 2).max(1);
+    let shares = arg_usize(args, "--shares", 3).max(threshold);
+    let grant = blind_grant(&data, threshold, shares).map_err(|e| anyhow!(e))?;
+    Ok(json!({
+        "ok": grant.plaintext == data,
+        "proxy_blind": grant.proxy_blind,
+        "threshold": grant.threshold,
+        "shares": grant.shares,
+        "bytes": grant.plaintext.len(),
+    }))
+}
+
+fn op_cfc(args: &[String]) -> Result<serde_json::Value> {
+    let input = [
+        arg_f32(args, "--rtt", 120.0),
+        arg_f32(args, "--loss", 1.0),
+        arg_f32(args, "--rpc-ok", 1.0),
+        arg_f32(args, "--nat", 0.9),
+        arg_f32(args, "--quality", 1.0),
+    ];
+    let decision: Decision = cfc_granule::decide(input);
+    Ok(json!({
+        "ok": true,
+        "decision": decision.as_str(),
+        "code": decision.as_i32(),
+        "input": input,
+    }))
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let op = arg(&args, "--op").unwrap_or_else(|| "all".to_string());
+    let result = match op.as_str() {
+        "rlnc" => op_rlnc(&args),
+        "biscuit" => op_biscuit(&args),
+        "umbral" => op_umbral(&args),
+        "cfc" => op_cfc(&args),
+        "all" => (|| {
+            let mut out = serde_json::Map::new();
+            out.insert("rlnc".into(), op_rlnc(&args)?);
+            out.insert("biscuit".into(), op_biscuit(&args)?);
+            out.insert("umbral".into(), op_umbral(&args)?);
+            out.insert("cfc".into(), op_cfc(&args)?);
+            out.insert("ok".into(), json!(true));
+            Ok(serde_json::Value::Object(out))
+        })(),
+        other => Err(anyhow!("unknown --op {other}")),
+    };
+    match result {
+        Ok(value) => {
+            println!("{}", serde_json::to_string(&value)?);
+            Ok(())
+        }
+        Err(exc) => {
+            println!("{}", json!({"ok": false, "error": exc.to_string()}));
+            std::process::exit(1);
+        }
+    }
+}

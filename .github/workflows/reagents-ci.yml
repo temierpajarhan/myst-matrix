@@ -1,0 +1,122 @@
+name: reagents-ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "matrix/reagents/**"
+      - "matrix/deploy.sdl.tpl"
+      - "matrix/orchestrator.py"
+      - "matrix/storage.py"
+      - "matrix/meta-actor/**"
+      - "tests/**"
+      - ".github/workflows/reagents-ci.yml"
+  pull_request:
+    paths:
+      - "matrix/reagents/**"
+      - "matrix/deploy.sdl.tpl"
+      - "matrix/orchestrator.py"
+      - "matrix/storage.py"
+      - "matrix/meta-actor/**"
+      - "tests/**"
+      - ".github/workflows/reagents-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  sdl:
+    name: Multi-stream SDL (akt sdl validate + structural checks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet pyyaml
+      - name: Render multi-stream SDL
+        env:
+          STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
+          SDK_IMAGE: "ghcr.io/example/myst-sdk-client:ci"
+          MYST_SDK_TOKEN: "ci-sdk-token"
+          UR_JWT_B64: "Y2ktand0"
+          BITPING_EMAIL: "ci@example.com"
+          BITPING_PASSWORD: "ci-password"
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "matrix")
+          import orchestrator
+          cfg = orchestrator.Config(dry_run=True)
+          cfg.sdk_image = os.environ["SDK_IMAGE"]
+          cfg.sdk_token = os.environ["MYST_SDK_TOKEN"]
+          drv = orchestrator.AkashConsoleDriver("akash-console:zero", cfg)
+          sdl = drv.render_sdl("node-01", {"STATE_URL": "", "STATE_PUSH_URL": ""})
+          assert "{{" not in sdl, "unrendered placeholder in SDL"
+          open(os.environ["RUNNER_TEMP"] + "/deploy.sdl.yaml", "w").write(sdl)
+          print(sdl)
+          PY
+      - name: Structural SDL checks
+        run: python3 tests/test_multistream_sdl.py -v
+      - name: Install akt (official Akash CLI, linux amd64)
+        env:
+          AKT_TAG: v1.1.3
+        run: |
+          set -euo pipefail
+          AKT_VERSION="${AKT_TAG#v}"
+          ARCHIVE="akt_${AKT_VERSION}_linux_amd64.zip"
+          BASE="https://github.com/akash-network/akt/releases/download/${AKT_TAG}"
+          curl -fsSL "$BASE/$ARCHIVE" -o "/tmp/$ARCHIVE"
+          curl -fsSL "$BASE/akt_${AKT_VERSION}_checksums.txt" -o /tmp/akt_checksums.txt
+          (cd /tmp && grep " $ARCHIVE$" akt_checksums.txt | sha256sum --check)
+          mkdir -p /tmp/akt-bin
+          unzip -o "/tmp/$ARCHIVE" akt -d /tmp/akt-bin
+          sudo install -m 0755 /tmp/akt-bin/akt /usr/local/bin/akt
+          akt version
+
+      - name: akt sdl validate (mandatory, 0 errors / 0 warnings)
+        run: |
+          set -euo pipefail
+          akt sdl validate "$RUNNER_TEMP/deploy.sdl.yaml" | tee /tmp/akt-validate.out
+          ! grep -Eiq '[1-9][0-9]* (error|warning)' /tmp/akt-validate.out
+          grep -q "0 warning(s)" /tmp/akt-validate.out
+
+  solc:
+    name: CommitAnchor.sol compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile with solc 0.8.26
+        run: |
+          mkdir -p "$RUNNER_TEMP/solc-out"
+          docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP/solc-out:/out" \
+            ethereum/solc:0.8.26 --bin --abi -o /out /src/matrix/reagents/skale/CommitAnchor.sol
+          ls -l "$RUNNER_TEMP/solc-out"
+          test -s "$RUNNER_TEMP/solc-out/CommitAnchor.bin"
+
+  icp:
+    name: ICP reanimator canister (cargo check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: cargo check
+        run: cargo check --target wasm32-unknown-unknown --manifest-path matrix/reagents/icp/Cargo.toml
+
+  meta-actor:
+    name: MetaActor typecheck + /reanimate determinism
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: matrix/meta-actor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: bun install
+      - run: npx --yes tsc --noEmit
+      - run: bun test

@@ -1,0 +1,76 @@
+name: layer1-ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "matrix/layer1/**"
+      - ".github/workflows/layer1-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  layert1:
+    name: Layer 1 workspace (check, test, wasm)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: matrix/layer1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, >= 1.91 for iroh 1.7)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1,wasm32-unknown-unknown
+          components: rustfmt
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout
+          version = tuple(int(p) for p in re.search(r"(\d+)\.(\d+)\.(\d+)", out).groups())
+          assert version >= (1, 91, 0), f"Rust {version} is older than 1.91 (iroh 1.7 needs it)"
+          print("toolchain ok:", version)
+          PY
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: matrix/layer1 -> target
+
+      - name: cargo check (workspace)
+        run: cargo check --workspace --all-targets
+
+      - name: cargo check (wasm targets)
+        run: |
+          cargo check -p cfc_granule --target wasm32-wasip1 --no-default-features
+          cargo check -p cfc_granule --target wasm32-unknown-unknown --no-default-features
+
+      - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
+        run: cargo test --workspace --all-targets -- --nocapture
+
+      - name: Build release granule (.wasm)
+        run: |
+          cargo build -p cfc_granule --target wasm32-wasip1 --release --no-default-features
+          GRANULE="target/wasm32-wasip1/release/cfc_granule.wasm"
+          test -s "$GRANULE"
+          ls -l "$GRANULE"
+          cp "$GRANULE" "$RUNNER_TEMP/cfc_granule.wasm"
+          sha256sum "$RUNNER_TEMP/cfc_granule.wasm"
+
+      - name: Upload granule artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfc-granule-wasm
+          path: ${{ runner.temp }}/cfc_granule.wasm
+          if-no-files-found: error

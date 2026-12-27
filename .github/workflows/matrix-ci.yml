@@ -76,10 +76,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install test deps
+        run: python3 -m pip install --quiet pyyaml
+
       - name: Compile and run unit tests
         run: |
           python3 -m py_compile matrix/*.py matrix/rpc-proxy/*.py tests/*.py
           python3 tests/test_akash_console.py -v
+          python3 tests/test_arweave_storage.py -v
+          python3 tests/test_multistream_sdl.py -v
 
   e2e:
     name: E2E nodeA to WebDAV to nodeB

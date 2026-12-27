@@ -1,0 +1,26 @@
+{
+  "$schema": "https://unpkg.com/wrangler@latest/config-schema.json",
+  "name": "matrix-meta-actor",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "META_ACTOR",
+        "class_name": "MetaActor"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MetaActor"]
+    }
+  ],
+  "vars": {
+    "UPSTREAM_RPCS": "https://polygon-rpc.com,https://rpc.ankr.com/polygon,https://polygon-bor-rpc.publicnode.com",
+    "AKASH_CONSOLE_URL": "https://console-api.akash.network",
+    "TRIAL_TTL_SECONDS": "79200",
+    "HANDOFF_LEAD_SECONDS": "1800"
+  }
+}

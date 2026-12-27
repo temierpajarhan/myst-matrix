@@ -1,0 +1,6 @@
+service : {
+  "configure" : (text, text) -> (variant { Ok : text; Err : text });
+  "get_config" : () -> (record { url : text; idempotency_key : text; ticks : nat64 }) query;
+  "ping" : () -> (text) query;
+  "tick" : () -> (variant { Ok : text; Err : text });
+}

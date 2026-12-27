@@ -1,0 +1,11 @@
+{
+  "canisters": {
+    "reanimator": {
+      "type": "rust",
+      "package": "reanimator",
+      "candid": "reanimator.did"
+    }
+  },
+  "output_env_file": ".env",
+  "version": 1
+}

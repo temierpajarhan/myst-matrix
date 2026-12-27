@@ -331,11 +331,17 @@ def get_json(path):
         return 0, {}
 
 matched = False
+ZERO = "0x" + "0" * 40
 status, body = get_json(f"/identities/{ident}/beneficiary")
 current = str(body.get("beneficiary", "")) if isinstance(body, dict) else ""
 if current.lower() == want:
     print(f"beneficiary bound on-chain: {current}", file=sys.stderr)
     matched = True
+elif current.lower() == ZERO:
+    # Local Keystore cache can be 0x000..0 until the on-chain registry syncs.
+    # This is NOT a conflict: rely on beneficiary-status and registration below.
+    print("beneficiary=0x000..0 (on-chain registry not synced yet); using status endpoints",
+          file=sys.stderr)
 
 status2, changes = get_json(f"/identities/{ident}/beneficiary-status")
 state = str(changes.get("state", "")).lower() if isinstance(changes, dict) else ""
@@ -348,6 +354,11 @@ if not matched and state == "completed" and change_to == want and not err:
     matched = True
 if state == "pending" and change_to == want:
     print("beneficiary change pending on-chain", file=sys.stderr)
+
+# Context only: a registered identity is already usable for payout status checks.
+reg_http, reg = get_json(f"/identities/{ident}/registration")
+reg_state = str(reg.get("status", "")).lower() if isinstance(reg, dict) else ""
+print(f"registration: http={reg_http} status={reg_state!r}", file=sys.stderr)
 
 if not matched:
     # Fallback: myst cli identities beneficiary-status <id>
@@ -367,6 +378,8 @@ if not matched:
     except Exception as exc:
         print(f"myst cli fallback unavailable: {exc}", file=sys.stderr)
 
+print("beneficiary confirmed" if matched else "beneficiary unconfirmed (will re-check with backoff)",
+      file=sys.stderr)
 sys.exit(0 if matched else 1)
 PY
 }
@@ -465,6 +478,11 @@ NEED_REGISTER=1
 NEED_BENEFICIARY=1
 REGISTER_ACCEPTED=0
 BENEFICIARY_REQUESTED=0
+# Bounded re-checks: a node must never hang forever on a zero/unconfirmed
+# beneficiary. After the cap the node keeps running and payout stays as set
+# in the Node UI.
+BENEFICIARY_RETRIES=0
+BENEFICIARY_MAX_RETRIES="${BENEFICIARY_MAX_RETRIES:-40}"
 MMN_SET=0
 FREE_REG_BLOCKED=0
 
@@ -533,13 +551,22 @@ init_node() {
     if verify_beneficiary "$IDENTITY_ADDRESS"; then
       log "beneficiary verified: $BENEFICIARY"
       NEED_BENEFICIARY=0
+      BENEFICIARY_RETRIES=0
       push_state "post-beneficiary" || true
-    elif [ "$BENEFICIARY_REQUESTED" = "0" ] && [ "$NEED_REGISTER" = "0" ]; then
-      if request_beneficiary_change "$IDENTITY_ADDRESS"; then
-        BENEFICIARY_REQUESTED=1
-      fi
     else
-      log "beneficiary not confirmed yet; will re-verify"
+      BENEFICIARY_RETRIES=$((BENEFICIARY_RETRIES + 1))
+      if [ "$BENEFICIARY_RETRIES" -ge "$BENEFICIARY_MAX_RETRIES" ]; then
+        log "beneficiary not confirmed after $BENEFICIARY_RETRIES checks; stop blocking and keep serving"
+        printf 'BENEFICIARY_UNCONFIRMED\n' > "$TMPFS_DIR/beneficiary_unconfirmed" 2>/dev/null || true
+        NEED_BENEFICIARY=0
+        BENEFICIARY_RETRIES=0
+      elif [ "$BENEFICIARY_REQUESTED" = "0" ] && [ "$NEED_REGISTER" = "0" ]; then
+        if request_beneficiary_change "$IDENTITY_ADDRESS"; then
+          BENEFICIARY_REQUESTED=1
+        fi
+      else
+        log "beneficiary not confirmed yet; will re-verify (attempt $BENEFICIARY_RETRIES/$BENEFICIARY_MAX_RETRIES)"
+      fi
     fi
   fi
 

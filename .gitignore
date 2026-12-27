@@ -30,6 +30,10 @@ __pycache__/
 *.egg-info/
 
 # --- Runtimes / builds / binaries ---
+target/
+matrix/layer1/target/
+*.cwasm
+*.wasm
 node_modules/
 .venv/
 venv/
