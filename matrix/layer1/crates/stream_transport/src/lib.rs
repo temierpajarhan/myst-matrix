@@ -140,6 +140,9 @@ pub async fn send_blob(
     send.write_all(blob).await.map_err(err)?;
     // iroh 1.7: finish() is fallible; closing the send side flushes the stream.
     send.finish().map_err(err)?;
+    // Wait until the peer acknowledges all data. Without this the connection is
+    // dropped while the stream is still in flight and the reader sees a reset.
+    let _ = send.stopped().await;
     Ok(())
 }
 
@@ -151,8 +154,8 @@ pub async fn accept_blob(endpoint: &Endpoint, max_bytes: usize) -> Result<Vec<u8
         .ok_or_else(|| TransportError("endpoint closed".into()))?;
     let connection = incoming.await.map_err(err)?;
     let (_send, mut recv) = connection.accept_bi().await.map_err(err)?;
-    let mut buf = Vec::new();
-    recv.read_to_end(max_bytes).await.map_err(err)?;
+    // iroh 1.7 `read_to_end` returns the bytes itself.
+    let buf = recv.read_to_end(max_bytes).await.map_err(err)?;
     Ok(buf)
 }
 
