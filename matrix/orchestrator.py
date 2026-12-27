@@ -1,0 +1,1822 @@
+#!/usr/bin/env python3
+"""24/7 orchestrator for the MystNodes serial pool (node-01 .. node-N).
+
+Features:
+  * serial slots node-01 .. node-N, each with its own encrypted state bundle
+    (STATE_URL / STATE_PUSH_URL templates with {node_id}) and its own
+    deterministic KDF password derived inside the node container;
+  * distributed slot lock with TTL (Redis when REDIS_URL is set, file lock with
+    TTL otherwise) so one keystore never runs in two places;
+  * real drivers: docker (local or DOCKER_HOST=ssh://...), oracle (tofu + ssh),
+    akash (akt / lease-shell, SDK client);
+  * probe runs INSIDE a candidate (docker exec / ssh / lease-shell);
+  * continuous loop polls /healthcheck, /nat/type, /identities/<id>/beneficiary-status
+    and /services; quality == 0 for > DEGRADED_SECONDS or TTL approaching triggers
+    reserve probe -> atomic handoff -> self-heal -> Gemini escalation.
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from decimal import Decimal, InvalidOperation
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import storage  # noqa: E402
+
+try:
+    import gemini_advisor
+except Exception:  # pragma: no cover
+    gemini_advisor = None
+
+try:
+    import redis as redis_lib
+except Exception:
+    redis_lib = None
+
+
+def load_env_file(path: str) -> None:
+    """Load KEY=VALUE pairs from a .env file without overriding existing env."""
+    path = os.path.expanduser(path)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                name = name.strip()
+                if name.startswith("export "):
+                    name = name[len("export "):].strip()
+                value = value.strip().strip('"').strip("'")
+                if name and name not in os.environ:
+                    os.environ[name] = value
+    except FileNotFoundError:
+        pass
+
+
+def log_event(event: str, **fields) -> None:
+    payload = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event}
+    payload.update(fields)
+    print(json.dumps(payload, default=str), flush=True)
+
+
+def slot_url(template: str, node_id: str) -> str:
+    template = (template or "").strip()
+    if not template:
+        return ""
+    if "{node_id}" in template:
+        return template.replace("{node_id}", node_id)
+    if template.endswith(".age"):
+        return template[:-4] + f"-{node_id}.age"
+    return template.rstrip("/") + f"/state-bundle-{node_id}.age"
+
+
+class DriverError(RuntimeError):
+    pass
+
+
+def _yaml_dq_inner(value) -> str:
+    """Escape a value for use inside a double-quoted YAML scalar."""
+    text = str(value)
+    return (text.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
+
+
+class Config:
+    def __init__(self, dry_run: bool = False):
+        owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "")
+        tag = os.environ.get("IMAGE_TAG", "1.43.8-matrix")
+        self.beneficiary = os.environ.get("BENEFICIARY", "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5")
+        self.image = os.environ.get("IMAGE") or (f"ghcr.io/{owner}/myst-mutator:{tag}" if owner else "")
+        self.sdk_image = os.environ.get("SDK_IMAGE") or (f"ghcr.io/{owner}/myst-sdk-client:{tag}" if owner else "")
+        self.slots = int(os.environ.get("NODE_COUNT", "1"))
+        self.targets = [t.strip() for t in os.environ.get("NODE_TARGETS", "docker:local").split(",") if t.strip()]
+        self.state_url_template = os.environ.get("STATE_URL", "")
+        self.state_push_url_template = os.environ.get("STATE_PUSH_URL", "")
+        self.rpc_proxy = os.environ.get("RPC_PROXY", "")
+        self.rpc_proxy_ca_cert = os.environ.get("RPC_PROXY_CA_CERT", "")
+        self.mmn_api_key = os.environ.get("MMN_API_KEY", "")
+        self.webdav_user = os.environ.get("WEBDAV_USER", "")
+        self.webdav_pass = os.environ.get("WEBDAV_PASS", "")
+        self.mesh_name = os.environ.get("MESH_NAME", "myst-node")
+        self.backup_interval = os.environ.get("BACKUP_INTERVAL", "300")
+        self.lock_ttl = int(os.environ.get("LOCK_TTL", "300"))
+        self.handoff_lead = int(os.environ.get("HANDOFF_LEAD", "90"))
+        self.degraded_seconds = int(os.environ.get("DEGRADED_SECONDS", "600"))
+        self.poll_interval = int(os.environ.get("POLL_INTERVAL", "30"))
+        self.ready_timeout = int(os.environ.get("READY_TIMEOUT", "240"))
+        self.redis_url = os.environ.get("REDIS_URL", "")
+        self.lock_dir = os.environ.get("LOCK_DIR", "/tmp/myst-locks")
+        self.state_file = os.environ.get("ORCH_STATE_FILE",
+                                         os.path.join(tempfile.gettempdir(), "myst-orchestrator-state.json"))
+        self.oracle_dir = os.environ.get("OCI_DIR", os.path.join(HERE, "oci"))
+        self.oracle_compartment = os.environ.get("OCI_COMPARTMENT_ID", "")
+        self.oracle_ssh_key = os.environ.get("OCI_SSH_KEY", "")
+        self.oracle_ssh_user = os.environ.get("OCI_SSH_USER", "ubuntu")
+        self.oracle_ssh_public_key = os.environ.get("OCI_SSH_PUBLIC_KEY", "")
+        self.oracle_admin_cidr = os.environ.get("OCI_ADMIN_CIDR", "0.0.0.0/0")
+        self.akash_bin = os.environ.get("AKASH_BIN", "akt")
+        self.akash_shell_bin = os.environ.get("AKASH_LEASE_SHELL_BIN", "provider-services")
+        self.akash_key = os.environ.get("AKASH_KEY", "")
+        self.akash_node = os.environ.get("AKASH_NODE", "")
+        self.akash_chain_id = os.environ.get("AKASH_CHAIN_ID", "akashnet-2")
+        self.akash_account = os.environ.get("AKASH_ACCOUNT", "")
+        self.akash_workdir = os.environ.get("AKASH_WORKDIR", "/tmp/myst-akash")
+        self.sdl_template = os.environ.get("AKASH_SDL_TEMPLATE", os.path.join(HERE, "deploy.sdl.tpl"))
+        # Akash Console API v1 (https://console-api.akash.network/v1/doc)
+        self.akash_console_url = os.environ.get("AKASH_CONSOLE_URL", "https://console-api.akash.network").rstrip("/")
+        self.akash_api_key = os.environ.get("AKASH_API_KEY", "").strip()
+        self.akash_organization_id = os.environ.get("AKASH_ORGANIZATION_ID", "").strip()
+        self.sdk_token = (os.environ.get("MYST_SDK_TOKEN") or os.environ.get("MMN_API_KEY") or "").strip()
+        self.akash_bid_timeout = float(os.environ.get("AKASH_BID_TIMEOUT", "90"))
+        self.akash_bid_poll = float(os.environ.get("AKASH_BID_POLL", "5"))
+        self.akash_lease_retries = int(os.environ.get("AKASH_LEASE_RETRIES", "3"))
+        self.akash_retry_delay = float(os.environ.get("AKASH_RETRY_DELAY", "5"))
+        self.akash_close_timeout = float(os.environ.get("AKASH_CLOSE_TIMEOUT", "300"))
+        self.akash_close_poll = float(os.environ.get("AKASH_CLOSE_POLL", "5"))
+        # Zero-flight trial rotation (24h trial: rotate at 22h; keep 30 min safety lead).
+        self.trial_ttl = int(os.environ.get("TRIAL_TTL_SECONDS", "79200"))
+        self.handoff_lead_seconds = int(os.environ.get("HANDOFF_LEAD_SECONDS", "1800"))
+        self.allow_free_reg_fallback = os.environ.get("ALLOW_FREE_REG_FALLBACK", "1")
+        self.zero_flight = False
+        self.dry_run = dry_run
+        try:
+            self.state_key = storage.resolve_identity()
+        except Exception:
+            if dry_run:
+                self.state_key = "DRY_RUN_PLACEHOLDER_STATE_KEY"
+            else:
+                raise
+
+
+# ---------------------------------------------------------------------------
+# distributed lock with TTL
+# ---------------------------------------------------------------------------
+class LockManager:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.r = None
+        if cfg.redis_url and redis_lib is not None:
+            client = redis_lib.from_url(cfg.redis_url, socket_timeout=5)
+            client.ping()
+            self.r = client
+        os.makedirs(cfg.lock_dir, exist_ok=True)
+
+    @staticmethod
+    def _key(node_id):
+        return f"lock:myst:slot:{node_id}"
+
+    def _path(self, node_id):
+        return os.path.join(self.cfg.lock_dir, f"slot-{node_id}.lock")
+
+    def acquire(self, node_id: str, lease_id: str) -> bool:
+        if self.r is not None:
+            return bool(self.r.set(self._key(node_id), lease_id, nx=True, ex=self.cfg.lock_ttl))
+        path = self._path(node_id)
+        payload = json.dumps({"lease": lease_id, "expires": time.time() + self.cfg.lock_ttl})
+        for _ in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(payload)
+                return True
+            except FileExistsError:
+                try:
+                    with open(path) as fh:
+                        data = json.load(fh)
+                    if float(data.get("expires", 0)) > time.time():
+                        return False
+                except Exception:
+                    pass
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+        return False
+
+    def refresh(self, node_id: str, lease_id: str) -> bool:
+        if self.r is not None:
+            lua = ("if redis.call('get',KEYS[1])==ARGV[1] then "
+                   "return redis.call('expire',KEYS[1],ARGV[2]) else return 0 end")
+            return bool(self.r.eval(lua, 1, self._key(node_id), lease_id, self.cfg.lock_ttl))
+        path = self._path(node_id)
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            if data.get("lease") != lease_id:
+                return False
+            data["expires"] = time.time() + self.cfg.lock_ttl
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)
+            return True
+        except Exception:
+            return False
+
+    def release(self, node_id: str, lease_id: str) -> bool:
+        if self.r is not None:
+            lua = ("if redis.call('get',KEYS[1])==ARGV[1] then "
+                   "return redis.call('del',KEYS[1]) else return 0 end")
+            return bool(self.r.eval(lua, 1, self._key(node_id), lease_id))
+        path = self._path(node_id)
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            if data.get("lease") == lease_id:
+                os.remove(path)
+                return True
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+        return False
+
+    def owner(self, node_id: str):
+        if self.r is not None:
+            val = self.r.get(self._key(node_id))
+            return val.decode() if val else None
+        try:
+            with open(self._path(node_id)) as fh:
+                return json.load(fh).get("lease")
+        except Exception:
+            return None
+
+    def ttl_remaining(self, node_id: str) -> int:
+        if self.r is not None:
+            ttl = self.r.ttl(self._key(node_id))
+            return int(ttl) if ttl and ttl > 0 else 0
+        try:
+            with open(self._path(node_id)) as fh:
+                data = json.load(fh)
+            return max(0, int(float(data.get("expires", 0)) - time.time()))
+        except Exception:
+            return 0
+
+
+# ---------------------------------------------------------------------------
+# drivers
+# ---------------------------------------------------------------------------
+API_GET_PY = (
+    "import json,sys,urllib.request,urllib.error\n"
+    "path=sys.argv[1]\n"
+    "try:\n"
+    "    r=urllib.request.urlopen('http://127.0.0.1:4050'+path,timeout=10)\n"
+    "    raw=r.read().decode('utf-8','replace')\n"
+    "    print(raw if raw else '{}')\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'_error':str(exc)}))\n"
+)
+
+
+def parse_last_json(text: str):
+    for line in reversed((text or "").strip().splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            return json.loads(line)
+        except Exception:
+            continue
+    return None
+
+
+class Driver:
+    scheme = ""
+    has_tequilapi = True
+    # True when the driver can only probe inside an already deployed target
+    # (Oracle VM container, Akash lease). Docker can probe a fresh container.
+    probe_after_deploy = False
+
+    def __init__(self, target: str, cfg: Config):
+        self.target = target
+        self.cfg = cfg
+
+    def probe(self, node_id: str) -> dict:
+        raise NotImplementedError
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        raise NotImplementedError
+
+    def stop(self, node_id: str) -> None:
+        raise NotImplementedError
+
+    def is_running(self, node_id: str) -> bool:
+        raise NotImplementedError
+
+    def restart(self, node_id: str) -> None:
+        raise NotImplementedError
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        raise NotImplementedError
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        raise NotImplementedError
+
+    def api_get(self, node_id: str, path: str):
+        if not self.has_tequilapi:
+            return {"_error": "driver has no TequilAPI"}
+        proc = self.exec_in_node(node_id, ["python3", "-c", API_GET_PY, path])
+        data = parse_last_json(proc.stdout)
+        if data is None:
+            return {"_error": (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:300]}
+        return data
+
+
+class DockerDriver(Driver):
+    scheme = "docker"
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        host = target.split(":", 1)[1] if ":" in target else "local"
+        self.docker_host = "" if host in ("local", "") else host
+        self.container = None
+
+    def _name(self, node_id):
+        return f"myst-{node_id}"
+
+    def _env(self):
+        env = os.environ.copy()
+        if self.docker_host:
+            env["DOCKER_HOST"] = self.docker_host
+        else:
+            env.pop("DOCKER_HOST", None)
+        return env
+
+    def _docker(self, args, timeout=600, check=True):
+        cmd = ["docker"] + args
+        proc = subprocess.run(cmd, env=self._env(), capture_output=True, text=True, timeout=timeout)
+        if check and proc.returncode != 0:
+            raise DriverError(f"{self.target} docker {' '.join(args[:2])} failed: "
+                              f"{(proc.stderr or proc.stdout).strip()[:400]}")
+        return proc
+
+    def probe(self, node_id: str) -> dict:
+        name = self._name(node_id)
+        running = self._docker(["inspect", "-f", "{{.State.Running}}", name], timeout=30, check=False)
+        if running.returncode == 0 and running.stdout.strip() == "true":
+            proc = self._docker(["exec", name, "python3", "/opt/matrix/probe.py"], timeout=90, check=False)
+        else:
+            if not self.cfg.image:
+                raise DriverError("IMAGE is not set; cannot run candidate probe")
+            args = ["run", "--rm", "--network", "host", "-e", "PROBE_ONLY=1"]
+            if self.cfg.rpc_proxy:
+                args += ["-e", f"RPC_PROXY={self.cfg.rpc_proxy}"]
+            if self.cfg.rpc_proxy_ca_cert:
+                args += ["-e", f"RPC_PROXY_CA_CERT={self.cfg.rpc_proxy_ca_cert}"]
+            args += [self.cfg.image]
+            proc = self._docker(args, timeout=120, check=False)
+        result = parse_last_json(proc.stdout) or {"pass": False, "raw": (proc.stdout + proc.stderr)[:500]}
+        return result
+
+    def _write_env_file(self, env: dict) -> str:
+        fd, path = tempfile.mkstemp(prefix="myst-env-")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            for k, v in env.items():
+                if v is None:
+                    continue
+                value = str(v).replace("\n", " ")
+                fh.write(f"{k}={value}\n")
+        return path
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        if not self.cfg.image:
+            raise DriverError("IMAGE is not set (set IMAGE or GITHUB_REPOSITORY_OWNER)")
+        name = self._name(node_id)
+        self._docker(["rm", "-f", name], timeout=60, check=False)
+        env_file = self._write_env_file(env)
+        try:
+            args = [
+                "run", "-d", "--name", name, "--restart", "unless-stopped",
+                "--mount", "type=tmpfs,destination=/var/lib/mysterium-node,tmpfs-size=256m",
+                "--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID",
+                "--device", "/dev/net/tun",
+                "--label", f"matrix.node_id={node_id}",
+                "--env-file", env_file,
+                self.cfg.image,
+            ]
+            self._docker(args, timeout=300)
+        finally:
+            try:
+                os.remove(env_file)
+            except FileNotFoundError:
+                pass
+        log_event("deploy", driver=self.target, node_id=node_id, container=name)
+        return name
+
+    def stop(self, node_id: str) -> None:
+        name = self._name(node_id)
+        self._docker(["stop", "-t", "30", name], timeout=90, check=False)
+        self._docker(["rm", "-f", name], timeout=60, check=False)
+
+    def is_running(self, node_id: str) -> bool:
+        proc = self._docker(["inspect", "-f", "{{.State.Running}}", self._name(node_id)],
+                            timeout=30, check=False)
+        return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+    def restart(self, node_id: str) -> None:
+        self._docker(["restart", "-t", "30", self._name(node_id)], timeout=90)
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        return self._docker(["exec", self._name(node_id)] + argv, timeout=60, check=False)
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        proc = self._docker(["logs", "--tail", str(lines), self._name(node_id)], timeout=30, check=False)
+        return (proc.stdout or "") + (proc.stderr or "")
+
+
+class OracleDriver(Driver):
+    """Oracle Always Free ARM64 via OpenTofu + SSH (docker inside the VM)."""
+    scheme = "oracle"
+    probe_after_deploy = True
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        self.name = target.split(":", 1)[1] if ":" in target else "default"
+        self.workdir = os.path.join(cfg.oracle_dir, self.name)
+        self._hosts = {}
+
+    def _tfvars_path(self):
+        return os.path.join(self.workdir, "terraform.tfvars.json")
+
+    def _host(self, node_id: str) -> str:
+        if self._hosts.get(node_id):
+            return self._hosts[node_id]
+        host_file = os.path.join(self.workdir, "host.txt")
+        if os.path.exists(host_file):
+            host = open(host_file).read().strip()
+            if host:
+                self._hosts[node_id] = host
+                return host
+        raise DriverError(f"oracle target {self.target}: no host for {node_id}; deploy first")
+
+    def _ssh_base(self):
+        key = self.cfg.oracle_ssh_key
+        if not key:
+            raise DriverError("OCI_SSH_KEY is required for oracle driver")
+        return [
+            "ssh", "-i", key,
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=10",
+        ]
+
+    def _ssh(self, node_id: str, command: str, timeout=180, input_text=None, check=False):
+        host = self._host(node_id)
+        cmd = self._ssh_base() + [f"{self.cfg.oracle_ssh_user}@{host}", command]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input_text)
+        if check and proc.returncode != 0:
+            raise DriverError(f"ssh {host} failed: {(proc.stderr or proc.stdout).strip()[:400]}")
+        return proc
+
+    def _tofu(self, args, timeout=1800, check=True):
+        if shutil.which("tofu") is None:
+            raise DriverError("tofu binary is required for oracle driver")
+        proc = subprocess.run(["tofu"] + args, cwd=self.workdir, capture_output=True,
+                              text=True, timeout=timeout)
+        if check and proc.returncode != 0:
+            raise DriverError(f"tofu {' '.join(args[:2])} failed: {(proc.stderr or proc.stdout).strip()[:600]}")
+        return proc
+
+    def _render(self, node_id: str, env: dict):
+        if not self.cfg.oracle_compartment:
+            raise DriverError("OCI_COMPARTMENT_ID is required for oracle driver")
+        os.makedirs(self.workdir, exist_ok=True)
+        main_src = os.path.join(HERE, "main.tf.tpl")
+        cloud_src = os.path.join(HERE, "cloud-init.yaml.tpl")
+        main_tf = open(main_src).read().replace("${IMAGE_URL}", self.cfg.image or "")
+        with open(os.path.join(self.workdir, "main.tf"), "w") as fh:
+            fh.write(main_tf)
+        shutil.copyfile(cloud_src, os.path.join(self.workdir, "cloud-init.yaml.tpl"))
+        tfvars = {
+            "compartment_id": self.cfg.oracle_compartment,
+            "image_url": self.cfg.image,
+            "beneficiary": self.cfg.beneficiary,
+            "state_key": self.cfg.state_key,
+            "state_url": env.get("STATE_URL", ""),
+            "state_push_url": env.get("STATE_PUSH_URL", ""),
+            "rpc_proxy": self.cfg.rpc_proxy,
+            "rpc_proxy_ca_cert": self.cfg.rpc_proxy_ca_cert,
+            "mmn_api_key": self.cfg.mmn_api_key,
+            "allow_free_reg_fallback": self.cfg.allow_free_reg_fallback,
+            "webdav_user": self.cfg.webdav_user,
+            "webdav_pass": self.cfg.webdav_pass,
+            "ssh_public_key": self.cfg.oracle_ssh_public_key,
+            "admin_cidr": self.cfg.oracle_admin_cidr,
+            "node_count": 1,
+        }
+        path = self._tfvars_path()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(tfvars, fh)
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        self._render(node_id, env)
+        if not os.path.isdir(os.path.join(self.workdir, ".terraform")):
+            self._tofu(["init", "-input=false", "-no-color"], timeout=900)
+        self._tofu(["apply", "-auto-approve", "-input=false", "-no-color",
+                    f"-var-file={self._tfvars_path()}"], timeout=1800)
+        out = self._tofu(["output", "-json"], timeout=120).stdout
+        data = json.loads(out or "{}")
+        ips = (data.get("instance_public_ips") or {}).get("value") or []
+        if not ips:
+            raise DriverError("tofu output instance_public_ips is empty")
+        host = ips[0]
+        self._hosts[node_id] = host
+        with open(os.path.join(self.workdir, "host.txt"), "w") as fh:
+            fh.write(host)
+        # wait for SSH + container readiness
+        deadline = time.time() + self.cfg.ready_timeout
+        last = ""
+        while time.time() < deadline:
+            proc = self._ssh(node_id, "docker inspect -f '{{.State.Running}}' myst-mutator", timeout=30)
+            if proc.returncode == 0 and proc.stdout.strip() == "true":
+                log_event("deploy", driver=self.target, node_id=node_id, host=host)
+                return host
+            last = (proc.stderr or proc.stdout).strip()[:200]
+            time.sleep(10)
+        raise DriverError(f"oracle VM {host} container not ready: {last}")
+
+    def probe(self, node_id: str) -> dict:
+        host_file = os.path.join(self.workdir, "host.txt")
+        if not os.path.exists(host_file):
+            raise DriverError(f"oracle target {self.target}: no VM deployed for probe")
+        proc = self._ssh(node_id, "docker exec myst-mutator python3 /opt/matrix/probe.py", timeout=90)
+        if proc.returncode != 0 and not parse_last_json(proc.stdout):
+            probe_src = open(os.path.join(HERE, "probe.py")).read()
+            prefix = f"RPC_PROXY={shlex.quote(self.cfg.rpc_proxy)} "
+            if self.cfg.rpc_proxy_ca_cert:
+                prefix += f"RPC_PROXY_CA_CERT={shlex.quote(self.cfg.rpc_proxy_ca_cert)} "
+            proc = self._ssh(node_id, prefix + "python3 -", timeout=90, input_text=probe_src)
+        result = parse_last_json(proc.stdout) or {"pass": False, "raw": (proc.stdout + proc.stderr)[:500]}
+        return result
+
+    def stop(self, node_id: str) -> None:
+        try:
+            self._ssh(node_id, "docker stop -t 30 myst-mutator", timeout=90)
+        except Exception:
+            pass
+        if os.path.exists(self._tfvars_path()):
+            try:
+                self._tofu(["destroy", "-auto-approve", "-input=false", "-no-color",
+                            f"-var-file={self._tfvars_path()}"], timeout=1800)
+            except Exception as exc:
+                log_event("oracle_destroy_failed", node_id=node_id, error=str(exc))
+        self._hosts.pop(node_id, None)
+        for name in ("host.txt",):
+            path = os.path.join(self.workdir, name)
+            if os.path.exists(path):
+                os.remove(path)
+
+    def is_running(self, node_id: str) -> bool:
+        try:
+            proc = self._ssh(node_id, "docker inspect -f '{{.State.Running}}' myst-mutator", timeout=30)
+            return proc.returncode == 0 and proc.stdout.strip() == "true"
+        except Exception:
+            return False
+
+    def restart(self, node_id: str) -> None:
+        self._ssh(node_id, "docker restart -t 30 myst-mutator", timeout=120, check=True)
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        command = "docker exec myst-mutator " + " ".join(shlex.quote(a) for a in argv)
+        return self._ssh(node_id, command, timeout=60)
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        proc = self._ssh(node_id, f"docker logs --tail {int(lines)} myst-mutator", timeout=30)
+        return (proc.stdout or "") + (proc.stderr or "")
+
+
+class AkashDriver(Driver):
+    """Akash SDK client via akt + lease-shell (no TequilAPI, no NET_ADMIN)."""
+    scheme = "akash"
+    has_tequilapi = False
+    probe_after_deploy = True
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        self.name = target.split(":", 1)[1] if ":" in target else "default"
+        self.workdir = os.path.join(cfg.akash_workdir, self.name)
+
+    def _require(self, binary_env: str):
+        binary = self.cfg.akash_bin if binary_env == "bin" else self.cfg.akash_shell_bin
+        if not binary or shutil.which(binary) is None:
+            raise DriverError(f"{binary!r} binary not found (set AKASH_BIN / AKASH_LEASE_SHELL_BIN)")
+        if not self.cfg.akash_key or not self.cfg.akash_node:
+            raise DriverError("AKASH_KEY and AKASH_NODE are required for akash driver")
+        return binary
+
+    def _run(self, cmd, timeout=300, check=True):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if check and proc.returncode != 0:
+            raise DriverError(f"{cmd[0]} failed: {(proc.stderr or proc.stdout).strip()[:500]}")
+        return proc
+
+    def _lease_path(self, node_id):
+        return os.path.join(self.workdir, f"lease-{node_id}.json")
+
+    def _lease(self, node_id):
+        path = self._lease_path(node_id)
+        if not os.path.exists(path):
+            raise DriverError(f"akash target {self.target}: no lease for {node_id}")
+        return json.load(open(path))
+
+    def _render_sdl(self, node_id, env):
+        template = open(self.cfg.sdl_template).read()
+        mapping = {
+            "SDK_IMAGE": self.cfg.sdk_image,
+            "MYST_SDK_TOKEN": self.cfg.sdk_token or self.cfg.mmn_api_key,
+            "BENEFICIARY": self.cfg.beneficiary,
+            "STATE_KEY": self.cfg.state_key,
+            "STATE_URL": env.get("STATE_URL", ""),
+            "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
+            "RPC_PROXY": self.cfg.rpc_proxy,
+            "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "MESH_NAME": self.cfg.mesh_name,
+            "BACKUP_INTERVAL": self.cfg.backup_interval,
+            "COUNT": "1",
+        }
+        mapping = {k: _yaml_dq_inner(v) for k, v in mapping.items()}
+        mapping["COUNT"] = "1"
+        for key, value in mapping.items():
+            template = template.replace("{{" + key + "}}", str(value))
+        if not self.cfg.sdk_image:
+            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
+        os.makedirs(self.workdir, exist_ok=True)
+        path = os.path.join(self.workdir, f"deploy-{node_id}.yaml")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(template)
+        return path
+
+    def _find_key(self, obj, key):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k.lower() == key.lower():
+                    return v
+                found = self._find_key(v, key)
+                if found is not None:
+                    return found
+        elif isinstance(obj, list):
+            for item in obj:
+                found = self._find_key(item, key)
+                if found is not None:
+                    return found
+        return None
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        binary = self._require("bin")
+        sdl = self._render_sdl(node_id, env)
+        proc = self._run([
+            binary, "tx", "deployment", "create", sdl,
+            "--from", self.cfg.akash_key, "--node", self.cfg.akash_node,
+            "--chain-id", self.cfg.akash_chain_id, "-y", "-o", "json",
+        ], timeout=300)
+        try:
+            tx = json.loads(proc.stdout)
+        except Exception:
+            tx = {}
+        dseq = self._find_key(tx, "dseq")
+        if dseq is None and self.cfg.akash_account:
+            q = self._run([binary, "query", "deployment", "list", "--owner", self.cfg.akash_account,
+                           "--node", self.cfg.akash_node, "-o", "json"], timeout=120)
+            deployments = self._find_key(json.loads(q.stdout or "{}"), "deployments") or []
+            if deployments:
+                last = deployments[-1]
+                dseq = self._find_key(last, "dseq") or (self._find_key(last, "deployment") or {}).get("dseq")
+        if dseq is None:
+            raise DriverError(f"could not determine dseq from akt output: {proc.stdout[:300]}")
+        provider = gseq = oseq = None
+        if self.cfg.akash_account:
+            for _ in range(24):
+                q = self._run([binary, "query", "market", "lease", "list",
+                               "--owner", self.cfg.akash_account, "--dseq", str(dseq),
+                               "--node", self.cfg.akash_node, "-o", "json"], timeout=60, check=False)
+                if q.returncode == 0:
+                    data = json.loads(q.stdout or "{}")
+                    leases = self._find_key(data, "leases") or []
+                    if leases:
+                        first = leases[0]
+                        lease = self._find_key(first, "lease") or first
+                        provider = self._find_key(lease, "provider")
+                        gseq = self._find_key(lease, "gseq")
+                        oseq = self._find_key(lease, "oseq")
+                        if provider and gseq is not None and oseq is not None:
+                            break
+                time.sleep(10)
+        if not (provider and gseq is not None and oseq is not None):
+            raise DriverError(f"no active Akash lease found for dseq={dseq}")
+        lease = {"node_id": node_id, "dseq": str(dseq), "gseq": str(gseq),
+                 "oseq": str(oseq), "provider": str(provider)}
+        with open(self._lease_path(node_id), "w") as fh:
+            json.dump(lease, fh)
+        log_event("deploy", driver=self.target, node_id=node_id, lease=lease)
+        return f"lease:{provider}:{dseq}:{gseq}:{oseq}"
+
+    def _lease_shell(self, node_id: str, argv: list):
+        binary = self._require("shell")
+        lease = self._lease(node_id)
+        cmd = [
+            binary, "lease-shell", "--from", self.cfg.akash_key,
+            "--dseq", lease["dseq"], "--gseq", lease["gseq"], "--oseq", lease["oseq"],
+            "--provider", lease["provider"], "--namespace", "myst-sdk-client", "--",
+        ] + argv
+        return self._run(cmd, timeout=120, check=False)
+
+    def probe(self, node_id: str) -> dict:
+        proc = self._lease_shell(node_id, ["/bin/sh", "-c", "python3 /opt/matrix/probe.py"])
+        result = parse_last_json(proc.stdout) or {"pass": False, "raw": (proc.stdout + proc.stderr)[:500]}
+        return result
+
+    def stop(self, node_id: str) -> None:
+        binary = self._require("bin")
+        lease = self._lease(node_id)
+        owner = self.cfg.akash_account or self.cfg.akash_key
+        self._run([binary, "tx", "deployment", "close", "--owner", owner,
+                   "--dseq", lease["dseq"], "--from", self.cfg.akash_key,
+                   "--node", self.cfg.akash_node, "--chain-id", self.cfg.akash_chain_id,
+                   "-y", "-o", "json"], timeout=300, check=False)
+        try:
+            os.remove(self._lease_path(node_id))
+        except FileNotFoundError:
+            pass
+
+    def is_running(self, node_id: str) -> bool:
+        binary = self._require("bin")
+        lease = self._lease(node_id)
+        owner = self.cfg.akash_account or self.cfg.akash_key
+        proc = self._run([binary, "query", "market", "lease", "get",
+                          "--owner", owner, "--dseq", lease["dseq"],
+                          "--gseq", lease["gseq"], "--oseq", lease["oseq"],
+                          "--provider", lease["provider"], "--node", self.cfg.akash_node,
+                          "-o", "json"], timeout=60, check=False)
+        if proc.returncode != 0:
+            return False
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except Exception:
+            return False
+        state = str(self._find_key(data, "state") or "").lower()
+        return state == "active"
+
+    def restart(self, node_id: str) -> None:
+        raise DriverError("akash driver self-heals through handoff (close + new deployment)")
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        return self._lease_shell(node_id, argv)
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        lease = self._lease(node_id)
+        binary = self._require("shell")
+        proc = self._run([
+            binary, "lease-logs", "--from", self.cfg.akash_key,
+            "--dseq", lease["dseq"], "--gseq", lease["gseq"], "--oseq", lease["oseq"],
+            "--provider", lease["provider"], "--tail", str(int(lines)),
+        ], timeout=60, check=False)
+        return (proc.stdout or "") + (proc.stderr or "")
+
+
+class AkashConsoleDriver(Driver):
+    """Akash Console API v1 driver (managed deployment, automatic billing).
+
+    Live contract verified against https://console-api.akash.network/v1/doc:
+      * POST /v1/deployments  body {"data": {"sdl", "name", "secretEnv"}}
+        -> 201 {"data": {"dseq", "manifest", "signTx"}}. No `deposit` field:
+        Console funds the deployment from the account/trial.
+        `secretEnv` names env vars that Console seals server-side (no client
+        encryption, secrets never returned afterwards).
+      * GET /v1/bids?dseq={dseq}
+        -> {"data": [{"bid": {"id": {owner,dseq,gseq,oseq,provider,bseq},
+           "state", "price": {denom, amount}}}]}
+      * POST /v1/leases body {"leases": [{dseq,gseq,oseq,provider}]}
+        -> 200. No `manifest` field: Console builds and sends it.
+        502 code=provider_unreachable   -> no lease exists, pick another bid
+        502 code=manifest_not_delivered -> lease exists, retry the same call
+        422 code=provider_manifest_invalid -> pick another bid
+      * GET /v1/deployments/{dseq}
+        -> {"data": {"deployment": {"state": "active|closed"}, "leases": [...]}}
+      * DELETE /v1/deployments/{dseq} -> 200; then poll GET until
+        deployment.state == "closed" (guarantees the remainder is refunded).
+    """
+    scheme = "akash-console"
+    has_tequilapi = False
+    probe_after_deploy = True
+    SECRET_ENV = ("MYST_SDK_TOKEN", "STATE_KEY")
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        self.name = target.split(":", 1)[1] if ":" in target else "default"
+        self.workdir = os.path.join(cfg.akash_workdir, "console-" + (self.name or "default"))
+        os.makedirs(self.workdir, exist_ok=True)
+
+    # ----- local lease records -----
+    def _lease_path(self, node_id):
+        return os.path.join(self.workdir, f"lease-{node_id}.json")
+
+    def _standby_path(self, node_id):
+        return os.path.join(self.workdir, f"standby-{node_id}.json")
+
+    @staticmethod
+    def _read_record(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _write_record(path, record):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh)
+        os.replace(tmp, path)
+
+    def current_record(self, node_id):
+        return self._read_record(self._lease_path(node_id))
+
+    def standby_record(self, node_id):
+        return self._read_record(self._standby_path(node_id))
+
+    # ----- HTTP -----
+    @staticmethod
+    def _err(body) -> str:
+        if not isinstance(body, dict):
+            return str(body)[:300]
+        parts = []
+        if body.get("code"):
+            parts.append(f"code={body.get('code')}")
+        if body.get("error"):
+            parts.append(f"error={str(body.get('error'))[:200]}")
+        if body.get("message"):
+            parts.append(f"message={str(body.get('message'))[:300]}")
+        if not parts and body.get("raw"):
+            parts.append(str(body.get("raw"))[:300])
+        return " ".join(parts) or json.dumps(body)[:300]
+
+    def _api(self, method: str, path: str, payload=None, timeout=60):
+        if not self.cfg.akash_api_key:
+            raise DriverError("AKASH_API_KEY is required for akash-console driver")
+        url = self.cfg.akash_console_url.rstrip("/") + path
+        headers = {"x-api-key": self.cfg.akash_api_key, "Accept": "application/json"}
+        if self.cfg.akash_organization_id:
+            headers["x-organization-id"] = self.cfg.akash_organization_id
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                try:
+                    body = json.loads(raw) if raw else {}
+                except Exception:
+                    body = {"raw": raw[:500]}
+                return resp.status, body
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            try:
+                body = json.loads(raw) if raw else {}
+            except Exception:
+                body = {"raw": raw[:500]}
+            return exc.code, body
+        except urllib.error.URLError as exc:
+            raise DriverError(f"akash-console {method} {path} network error: {exc.reason}")
+        except Exception as exc:
+            raise DriverError(f"akash-console {method} {path} error: {exc}")
+
+    # ----- SDL -----
+    def render_sdl(self, node_id: str, env: dict, redact: bool = False) -> str:
+        if not self.cfg.sdk_image:
+            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
+        with open(self.cfg.sdl_template, "r", encoding="utf-8") as fh:
+            template = fh.read()
+        values = {
+            "SDK_IMAGE": self.cfg.sdk_image,
+            "MYST_SDK_TOKEN": self.cfg.sdk_token,
+            "BENEFICIARY": self.cfg.beneficiary,
+            "STATE_KEY": self.cfg.state_key,
+            "STATE_URL": env.get("STATE_URL", ""),
+            "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
+            "RPC_PROXY": self.cfg.rpc_proxy,
+            "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "MESH_NAME": self.cfg.mesh_name,
+            "BACKUP_INTERVAL": self.cfg.backup_interval,
+            "COUNT": "1",
+        }
+        for key, value in values.items():
+            text = str(value)
+            if redact and key in self.SECRET_ENV:
+                text = f"REDACTED_{key}_{len(text)}_CHARS"
+            template = template.replace("{{" + key + "}}", _yaml_dq_inner(text))
+        return template
+
+    # ----- deployments -----
+    def create_deployment(self, node_id: str, env: dict) -> str:
+        sdl = self.render_sdl(node_id, env)
+        payload = {
+            "data": {
+                "sdl": sdl,
+                "name": f"myst-{node_id}",
+                "secretEnv": list(self.SECRET_ENV),
+            }
+        }
+        status, body = self._api("POST", "/v1/deployments", payload, timeout=120)
+        if status not in (200, 201, 202):
+            raise DriverError(f"akash-console create deployment failed: HTTP {status} {self._err(body)}")
+        data = body.get("data") if isinstance(body, dict) else None
+        dseq = str((data or {}).get("dseq", "")).strip()
+        if not dseq:
+            raise DriverError(f"akash-console create deployment returned no dseq: HTTP {status} {self._err(body)}")
+        log_event("akash_console_deploy_created", node_id=node_id, dseq=dseq, http=status)
+        return dseq
+
+    def list_bids(self, dseq: str) -> list:
+        status, body = self._api("GET", f"/v1/bids?dseq={urllib.parse.quote(str(dseq))}", timeout=60)
+        if status != 200:
+            raise DriverError(f"akash-console list bids failed: HTTP {status} {self._err(body)}")
+        items = body.get("data") if isinstance(body, dict) else body
+        out = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            bid = item.get("bid", item)
+            bid_id = bid.get("id") or {}
+            price = bid.get("price") or {}
+            try:
+                amount = Decimal(str(price.get("amount", "0")))
+                if not amount.is_finite():
+                    amount = Decimal("0")
+            except (InvalidOperation, ValueError, TypeError):
+                amount = Decimal("0")
+            out.append({
+                "dseq": str(bid_id.get("dseq", dseq)),
+                "gseq": int(bid_id.get("gseq", 1)),
+                "oseq": int(bid_id.get("oseq", 0)),
+                "provider": str(bid_id.get("provider", "")),
+                "bseq": bid_id.get("bseq"),
+                "state": str(bid.get("state", "")).lower(),
+                "price": str(price.get("amount", "")),
+                "denom": str(price.get("denom", "")),
+                "price_dec": amount,
+            })
+        return out
+
+    def wait_for_bids(self, dseq: str) -> list:
+        deadline = time.time() + max(0.0, self.cfg.akash_bid_timeout)
+        while True:
+            bids = [b for b in self.list_bids(dseq)
+                    if b["state"] == "open" and b["provider"]]
+            bids.sort(key=lambda b: (b["price_dec"], b["provider"], b["oseq"]))
+            if bids:
+                return bids
+            if time.time() >= deadline:
+                return []
+            time.sleep(max(0.01, self.cfg.akash_bid_poll))
+
+    def create_lease(self, dseq: str, bid: dict) -> bool:
+        """Create lease + send manifest through Console (no `manifest` field).
+
+        Returns True on success, False when this bid must be skipped
+        (provider_unreachable / provider_manifest_invalid).
+        Raises DriverError when manifest retries are exhausted or on other errors.
+        """
+        payload = {"leases": [{
+            "dseq": str(dseq),
+            "gseq": int(bid["gseq"]),
+            "oseq": int(bid["oseq"]),
+            "provider": bid["provider"],
+        }]}
+        max_attempts = max(1, int(self.cfg.akash_lease_retries))
+        attempts = 0
+        while True:
+            attempts += 1
+            status, body = self._api("POST", "/v1/leases", payload, timeout=120)
+            if status in (200, 201):
+                log_event("akash_console_lease_created", dseq=str(dseq),
+                          provider=bid["provider"], attempts=attempts)
+                return True
+            code = str((body or {}).get("code", "")) if isinstance(body, dict) else ""
+            if status == 502 and code == "provider_unreachable":
+                log_event("akash_console_provider_unreachable", dseq=str(dseq),
+                          provider=bid["provider"], message=self._err(body))
+                return False
+            if status == 422 and code == "provider_manifest_invalid":
+                log_event("akash_console_provider_manifest_invalid", dseq=str(dseq),
+                          provider=bid["provider"], message=self._err(body))
+                return False
+            if status == 502 and code == "manifest_not_delivered":
+                log_event("akash_console_manifest_not_delivered", dseq=str(dseq),
+                          provider=bid["provider"], attempt=attempts, message=self._err(body))
+                if attempts >= max_attempts:
+                    raise DriverError(f"akash-console manifest_not_delivered for dseq={dseq} "
+                                      f"provider={bid['provider']} after {attempts} attempts")
+                time.sleep(max(0.01, self.cfg.akash_retry_delay))
+                continue
+            raise DriverError(f"akash-console create lease failed: HTTP {status} {self._err(body)}")
+
+    def get_state(self, dseq: str):
+        """Return (deployment_state_lowercase, leases). Empty state on 404."""
+        status, body = self._api("GET", f"/v1/deployments/{urllib.parse.quote(str(dseq))}", timeout=60)
+        if status == 404:
+            return "", []
+        if status != 200:
+            raise DriverError(f"akash-console get deployment {dseq} failed: HTTP {status} {self._err(body)}")
+        data = body.get("data") if isinstance(body, dict) else {}
+        deployment = (data or {}).get("deployment") or {}
+        leases = (data or {}).get("leases") or []
+        return str(deployment.get("state", "")).lower(), leases
+
+    def _wait_active_for(self, dseq: str) -> bool:
+        deadline = time.time() + max(5.0, float(self.cfg.ready_timeout))
+        while time.time() < deadline:
+            state, leases = self.get_state(dseq)
+            if state == "closed":
+                return False
+            if state == "active" and any(str(l.get("state", "")).lower() == "active"
+                                          for l in leases if isinstance(l, dict)):
+                return True
+            time.sleep(min(5.0, max(0.05, self.cfg.akash_bid_poll)))
+        return False
+
+    def deploy(self, node_id: str, env: dict, standby: bool = False) -> str:
+        if not self.cfg.sdk_image:
+            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
+        if not self.cfg.sdk_token:
+            raise DriverError("MYST_SDK_TOKEN is required for akash-console deployments")
+        path = self._standby_path(node_id) if standby else self._lease_path(node_id)
+        if not standby:
+            existing = self._read_record(path)
+            if existing and self._record_running(existing):
+                log_event("akash_console_adopt_existing", node_id=node_id, dseq=existing.get("dseq"),
+                          provider=existing.get("provider"))
+                return f"console:{existing['dseq']}:{existing.get('provider', '')}"
+        dseq = self.create_deployment(node_id, env)
+        chosen = None
+        try:
+            bids = self.wait_for_bids(dseq)
+            if not bids:
+                raise DriverError(f"akash-console: no open bids for dseq={dseq} "
+                                  f"within {self.cfg.akash_bid_timeout}s")
+            for bid in bids:
+                if self.create_lease(dseq, bid):
+                    chosen = bid
+                    break
+            if chosen is None:
+                raise DriverError(f"akash-console: no provider accepted the lease for dseq={dseq}")
+            record = {
+                "node_id": node_id,
+                "dseq": str(dseq),
+                "gseq": int(chosen["gseq"]),
+                "oseq": int(chosen["oseq"]),
+                "provider": chosen["provider"],
+                "price": chosen.get("price", ""),
+                "denom": chosen.get("denom", ""),
+                "created_at": time.time(),
+                "url": self.cfg.akash_console_url,
+            }
+            if not self._wait_active_for(dseq):
+                raise DriverError(f"akash-console: deployment {dseq} did not become active")
+        except BaseException:
+            try:
+                self.close_dseq(dseq)
+            except Exception as exc:
+                log_event("akash_console_cleanup_close_failed", node_id=node_id,
+                          dseq=str(dseq), error=str(exc))
+            raise
+        self._write_record(path, record)
+        log_event("deploy", driver=self.target, node_id=node_id, dseq=str(dseq),
+                  provider=chosen["provider"], standby=standby, price=chosen.get("price"),
+                  denom=chosen.get("denom"))
+        return f"console:{dseq}:{chosen['provider']}"
+
+    def deploy_standby(self, node_id: str, env: dict) -> str:
+        return self.deploy(node_id, env, standby=True)
+
+    def promote_standby(self, node_id: str) -> None:
+        os.replace(self._standby_path(node_id), self._lease_path(node_id))
+
+    def discard_standby(self, node_id: str) -> None:
+        record = self._read_record(self._standby_path(node_id))
+        if record and record.get("dseq"):
+            try:
+                self.close_dseq(record["dseq"])
+            except Exception as exc:
+                log_event("akash_console_standby_close_failed", node_id=node_id,
+                          dseq=record.get("dseq"), error=str(exc))
+        try:
+            os.remove(self._standby_path(node_id))
+        except FileNotFoundError:
+            pass
+
+    def close_dseq(self, dseq: str) -> bool:
+        dseq = str(dseq)
+        status, body = self._api("DELETE", f"/v1/deployments/{urllib.parse.quote(dseq)}", timeout=120)
+        if status not in (200, 202, 404):
+            raise DriverError(f"akash-console close deployment {dseq} failed: HTTP {status} {self._err(body)}")
+        missing = status == 404
+        deadline = time.time() + max(0.0, float(self.cfg.akash_close_timeout))
+        last = "unknown"
+        while True:
+            try:
+                state, _leases = self.get_state(dseq)
+            except DriverError as exc:
+                state, last = None, f"error: {exc}"
+            if state == "closed":
+                log_event("akash_console_deployment_closed", dseq=dseq, delete_http=status)
+                return True
+            if state == "" and missing:
+                log_event("akash_console_deployment_closed", dseq=dseq, delete_http=status,
+                          note="not_found after DELETE 404")
+                return True
+            if state is not None:
+                last = state or "not_found"
+            if time.time() >= deadline:
+                raise DriverError(f"akash-console deployment {dseq} not closed after "
+                                  f"{self.cfg.akash_close_timeout}s (state={last!r})")
+            time.sleep(max(0.01, self.cfg.akash_close_poll))
+
+    def _record_running(self, record: dict) -> bool:
+        dseq = (record or {}).get("dseq")
+        if not dseq:
+            return False
+        try:
+            state, leases = self.get_state(dseq)
+        except DriverError:
+            return False
+        if state != "active":
+            return False
+        provider = str(record.get("provider", ""))
+        for lease in leases:
+            if not isinstance(lease, dict) or str(lease.get("state", "")).lower() != "active":
+                continue
+            lease_provider = str((lease.get("id") or {}).get("provider", ""))
+            if not provider or not lease_provider or lease_provider == provider:
+                return True
+        return False
+
+    def record_running(self, record: dict) -> bool:
+        return self._record_running(record)
+
+    def probe(self, node_id: str) -> dict:
+        record = self._read_record(self._lease_path(node_id))
+        if not record:
+            return {"pass": False, "driver": self.scheme, "reason": "no active deployment record"}
+        try:
+            state, leases = self.get_state(record["dseq"])
+        except Exception as exc:
+            return {"pass": False, "driver": self.scheme, "dseq": record.get("dseq"),
+                    "error": str(exc)[:300]}
+        active = [l for l in leases if isinstance(l, dict) and str(l.get("state", "")).lower() == "active"]
+        return {"pass": state == "active" and bool(active), "driver": self.scheme,
+                "dseq": record.get("dseq"), "provider": record.get("provider"),
+                "deployment_state": state, "active_leases": len(active)}
+
+    def stop(self, node_id: str) -> None:
+        errors = []
+        for path in (self._standby_path(node_id), self._lease_path(node_id)):
+            record = self._read_record(path)
+            if not record:
+                continue
+            dseq = record.get("dseq")
+            if not dseq:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                continue
+            try:
+                self.close_dseq(dseq)
+            except Exception as exc:
+                errors.append(f"dseq={dseq}: {exc}")
+                continue
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        if errors:
+            raise DriverError("akash-console stop failed: " + "; ".join(errors))
+
+    def is_running(self, node_id: str) -> bool:
+        return self._record_running(self._read_record(self._lease_path(node_id)))
+
+    def restart(self, node_id: str) -> None:
+        raise DriverError("akash-console self-heals through zero-flight handoff (new deployment + close)")
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        raise DriverError("akash-console driver has no exec; uses Console API only")
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        record = self._read_record(self._lease_path(node_id))
+        info = {"driver": self.scheme, "lease": record}
+        if record and record.get("dseq"):
+            try:
+                state, leases = self.get_state(record["dseq"])
+                info["deployment_state"] = state
+                info["leases"] = leases
+            except Exception as exc:
+                info["error"] = str(exc)
+        return json.dumps(info, default=str)
+
+
+DRIVER_CLASSES = {"docker": DockerDriver, "oracle": OracleDriver, "akash": AkashDriver,
+                  "akash-console": AkashConsoleDriver}
+
+
+# ---------------------------------------------------------------------------
+# orchestrator
+# ---------------------------------------------------------------------------
+class Slot:
+    def __init__(self, node_id: str):
+        self.node_id = node_id
+        self.target = ""
+        self.lease_id = ""
+        self.identity = ""
+        self.started_at = 0.0
+        self.degraded_since = None
+        self.failures = 0
+        self.lease_expiry = 0.0
+
+    def to_dict(self):
+        return self.__dict__.copy()
+
+    def load(self, data: dict):
+        for k, v in (data or {}).items():
+            if hasattr(self, k):
+                setattr(self, k, v)
+
+
+class Orchestrator:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.locks = LockManager(cfg)
+        self.drivers = {}
+        self.slots = [Slot(f"node-{i:02d}") for i in range(1, cfg.slots + 1)]
+        self.failure_counts = {}
+        self._stop = False
+        self._load_state()
+
+    # ----- state -----
+    def _load_state(self):
+        if not os.path.exists(self.cfg.state_file):
+            return
+        try:
+            data = json.load(open(self.cfg.state_file))
+            for slot in self.slots:
+                slot.load((data.get("slots") or {}).get(slot.node_id))
+        except Exception as exc:
+            log_event("state_load_error", error=str(exc))
+
+    def _save_state(self):
+        data = {"slots": {s.node_id: s.to_dict() for s in self.slots}, "saved": time.time()}
+        tmp = self.cfg.state_file + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, self.cfg.state_file)
+
+    # ----- helpers -----
+    def driver(self, target: str) -> Driver:
+        if target not in self.drivers:
+            if ":" in target:
+                scheme = target.split(":", 1)[0]
+            else:
+                scheme = "docker"
+            klass = DRIVER_CLASSES.get(scheme)
+            if klass is None:
+                raise DriverError(f"unknown driver scheme in target {target!r}")
+            self.drivers[target] = klass(target, self.cfg)
+        return self.drivers[target]
+
+    def slot_env(self, node_id: str) -> dict:
+        return {
+            "BENEFICIARY": self.cfg.beneficiary,
+            "NODE_ID": node_id,
+            "STATE_KEY": self.cfg.state_key,
+            "STATE_URL": slot_url(self.cfg.state_url_template, node_id),
+            "STATE_PUSH_URL": slot_url(self.cfg.state_push_url_template, node_id),
+            "RPC_PROXY": self.cfg.rpc_proxy,
+            "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
+            "MMN_API_KEY": self.cfg.mmn_api_key,
+            "WEBDAV_USER": self.cfg.webdav_user,
+            "WEBDAV_PASS": self.cfg.webdav_pass,
+            "BACKUP_INTERVAL": self.cfg.backup_interval,
+            "MESH_NAME": self.cfg.mesh_name,
+            "ALLOW_FREE_REG_FALLBACK": self.cfg.allow_free_reg_fallback,
+        }
+
+    def _reserve_target(self, slot: Slot):
+        used = {s.target for s in self.slots if s is not slot and s.target}
+        for target in self.cfg.targets:
+            if target != slot.target and target not in used:
+                return target
+        return None
+
+    def _escalate(self, key: str, context: str):
+        count = self.failure_counts.get(key, 0) + 1
+        self.failure_counts[key] = count
+        log_event("failure", key=key, count=count, context=context[:500])
+        if count >= 2 and gemini_advisor is not None:
+            try:
+                code = open(__file__).read()[:6000]
+                answer = gemini_advisor.escalate(f"key={key}\n{context}", code)
+                log_event("gemini_escalation", key=key, answer=answer[:400])
+            except Exception as exc:
+                log_event("gemini_escalation_error", key=key, error=str(exc))
+
+    def verify_bundle(self, node_id: str) -> bool:
+        url = slot_url(self.cfg.state_push_url_template, node_id)
+        if not url:
+            log_event("verify_bundle_skipped", node_id=node_id, reason="STATE_PUSH_URL unset")
+            return True
+        fd, tmp = tempfile.mkstemp(prefix="verify-bundle-")
+        os.close(fd)
+        try:
+            storage.download(url, tmp)
+            with open(tmp, "rb") as fh:
+                head = fh.read(30)
+            ok = head.startswith(b"age-encryption.org")
+            log_event("verify_bundle", node_id=node_id, url=url, encrypted=ok)
+            return ok
+        except Exception as exc:
+            log_event("verify_bundle_failed", node_id=node_id, url=url, error=str(exc))
+            return False
+        finally:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
+
+    def wait_ready(self, slot: Slot) -> bool:
+        drv = self.driver(slot.target)
+        deadline = time.time() + self.cfg.ready_timeout
+        while time.time() < deadline and not self._stop:
+            try:
+                if drv.is_running(slot.node_id):
+                    if not drv.has_tequilapi:
+                        return True
+                    health = drv.api_get(slot.node_id, "/healthcheck")
+                    if isinstance(health, dict) and "_error" not in health:
+                        return True
+            except Exception as exc:
+                log_event("wait_ready_error", node_id=slot.node_id, error=str(exc)[:200])
+            time.sleep(5)
+        return False
+
+    def _capture_identity(self, slot: Slot):
+        drv = self.driver(slot.target)
+        if not drv.has_tequilapi:
+            return
+        try:
+            body = drv.api_get(slot.node_id, "/identities")
+            ids = body.get("identities") if isinstance(body, dict) else body
+            if ids and isinstance(ids[0], dict) and ids[0].get("id"):
+                slot.identity = ids[0]["id"]
+        except Exception:
+            pass
+
+    # ----- lifecycle -----
+    def start_slot(self, slot: Slot, target: str) -> bool:
+        lease_id = f"{target}:{socket.gethostname()}:{int(time.time())}"
+        if not self.locks.acquire(slot.node_id, lease_id):
+            log_event("lock_busy", node_id=slot.node_id, owner=self.locks.owner(slot.node_id))
+            return False
+        slot.lease_id = lease_id
+        slot.lease_expiry = time.time() + self.cfg.lock_ttl
+        try:
+            drv = self.driver(target)
+            if not drv.probe_after_deploy:
+                probe = drv.probe(slot.node_id)
+                log_event("probe", node_id=slot.node_id, target=target, result=probe)
+                if not probe.get("pass"):
+                    self._escalate(f"probe:{target}", json.dumps(probe))
+                    self.locks.release(slot.node_id, lease_id)
+                    slot.lease_id = ""
+                    return False
+            drv.deploy(slot.node_id, self.slot_env(slot.node_id))
+            slot.target = target
+            slot.started_at = time.time()
+            if drv.probe_after_deploy:
+                probe = drv.probe(slot.node_id)
+                log_event("probe", node_id=slot.node_id, target=target, result=probe)
+                if not probe.get("pass"):
+                    self._escalate(f"probe:{target}", json.dumps(probe))
+                    drv.stop(slot.node_id)
+                    slot.target = ""
+                    self.locks.release(slot.node_id, lease_id)
+                    slot.lease_id = ""
+                    return False
+            if not self.wait_ready(slot):
+                self._escalate(f"ready:{target}", f"node {slot.node_id} not ready on {target}")
+                drv.stop(slot.node_id)
+                slot.target = ""
+                self.locks.release(slot.node_id, lease_id)
+                slot.lease_id = ""
+                return False
+            self._capture_identity(slot)
+            slot.degraded_since = None
+            self._save_state()
+            log_event("slot_started", node_id=slot.node_id, target=target, identity=slot.identity)
+            return True
+        except Exception as exc:
+            log_event("start_failed", node_id=slot.node_id, target=target, error=str(exc))
+            key = "zero_flight:deploy" if self.cfg.zero_flight else f"start:{target}"
+            self._escalate(key, f"{slot.node_id}: {exc}")
+            self.locks.release(slot.node_id, lease_id)
+            slot.lease_id = ""
+            return False
+
+    def stop_slot(self, slot: Slot, reason: str, release_lock: bool = True):
+        drv = self.driver(slot.target)
+        log_event("slot_stop", node_id=slot.node_id, target=slot.target, reason=reason)
+        try:
+            drv.stop(slot.node_id)
+        except Exception as exc:
+            log_event("slot_stop_error", node_id=slot.node_id, error=str(exc))
+        self.verify_bundle(slot.node_id)
+        if release_lock and slot.lease_id:
+            self.locks.release(slot.node_id, slot.lease_id)
+        slot.target = ""
+        slot.lease_id = "" if release_lock else slot.lease_id
+        self._save_state()
+
+    def _replace_slot(self, slot: Slot, reason: str) -> bool:
+        """Close the current deployment and start a fresh one on the same target."""
+        target = slot.target
+        self.stop_slot(slot, reason, release_lock=True)
+        if not target:
+            return False
+        return self.start_slot(slot, target)
+
+    def zero_flight_rotate(self, slot: Slot, reason: str) -> bool:
+        """Raise the replacement deployment, confirm it is active, close the old one."""
+        if not slot.target:
+            return False
+        drv = self.driver(slot.target)
+        if not hasattr(drv, "deploy_standby"):
+            return False
+        if slot.lease_id and not self.locks.refresh(slot.node_id, slot.lease_id):
+            log_event("zero_flight_lock_lost", node_id=slot.node_id)
+        log_event("zero_flight_rotate_begin", node_id=slot.node_id, target=slot.target, reason=reason)
+        old_record = drv.current_record(slot.node_id)
+        old_closed = False
+        try:
+            standby = drv.standby_record(slot.node_id)
+            if standby and drv.record_running(standby):
+                log_event("zero_flight_standby_reused", node_id=slot.node_id, dseq=standby.get("dseq"))
+            else:
+                drv.discard_standby(slot.node_id)
+                drv.deploy_standby(slot.node_id, self.slot_env(slot.node_id))
+                standby = drv.standby_record(slot.node_id)
+            if not standby or not standby.get("dseq") or not drv.record_running(standby):
+                raise DriverError(f"replacement deployment is not active: {standby}")
+            log_event("zero_flight_standby_started", node_id=slot.node_id,
+                      dseq=standby.get("dseq"), provider=standby.get("provider"))
+            if old_record and str(old_record.get("dseq")) != str(standby.get("dseq")):
+                drv.close_dseq(old_record["dseq"])
+                old_closed = True
+                log_event("zero_flight_old_closed", node_id=slot.node_id, dseq=old_record.get("dseq"))
+            drv.promote_standby(slot.node_id)
+            slot.started_at = time.time()
+            slot.degraded_since = None
+            if slot.lease_id:
+                self.locks.refresh(slot.node_id, slot.lease_id)
+                slot.lease_expiry = time.time() + self.cfg.lock_ttl
+            self._save_state()
+            log_event("zero_flight_rotated", node_id=slot.node_id,
+                      old_dseq=(old_record or {}).get("dseq"),
+                      new_dseq=standby.get("dseq"), provider=standby.get("provider"))
+            return True
+        except Exception as exc:
+            log_event("zero_flight_rotate_failed", node_id=slot.node_id, error=str(exc))
+            try:
+                if old_closed:
+                    # Old deployment is gone: keep the replacement as active lease.
+                    drv.promote_standby(slot.node_id)
+                    slot.started_at = time.time()
+                    self._save_state()
+                else:
+                    drv.discard_standby(slot.node_id)
+            except Exception as recovery_exc:
+                log_event("zero_flight_rotate_recovery_failed", node_id=slot.node_id,
+                          error=str(recovery_exc))
+            self._escalate(f"zero_flight:rotate:{slot.node_id}", f"{reason}: {exc}")
+            return False
+
+    def handoff(self, slot: Slot, reason: str) -> bool:
+        old_target = slot.target
+        new_target = self._reserve_target(slot)
+        if not new_target:
+            log_event("handoff_no_reserve", node_id=slot.node_id, current=old_target, reason=reason)
+            self._escalate(f"handoff:{slot.node_id}", f"{reason}: no reserve target configured")
+            return False
+        log_event("handoff_begin", node_id=slot.node_id, old=old_target, new=new_target, reason=reason)
+        # Keep the same slot lock for the whole handoff (no dual keystore usage).
+        if not slot.lease_id or not self.locks.refresh(slot.node_id, slot.lease_id):
+            lease_id = f"{new_target}:{socket.gethostname()}:{int(time.time())}"
+            if not self.locks.acquire(slot.node_id, lease_id):
+                log_event("handoff_lock_busy", node_id=slot.node_id,
+                          owner=self.locks.owner(slot.node_id))
+                return False
+            slot.lease_id = lease_id
+        self.locks.refresh(slot.node_id, slot.lease_id)
+        old_drv = self.driver(old_target) if old_target else None
+        if old_drv:
+            try:
+                # SIGTERM inside the node triggers a graceful BoltDB close + final push.
+                old_drv.stop(slot.node_id)
+            except Exception as exc:
+                log_event("handoff_old_stop_error", node_id=slot.node_id, error=str(exc))
+        self.locks.refresh(slot.node_id, slot.lease_id)
+        if not self.verify_bundle(slot.node_id):
+            log_event("handoff_bundle_missing", node_id=slot.node_id)
+            self._escalate(f"bundle:{slot.node_id}", "final state bundle missing/not encrypted after stop")
+            if old_drv and old_target:
+                try:
+                    old_drv.deploy(slot.node_id, self.slot_env(slot.node_id))
+                except Exception:
+                    pass
+            return False
+        new_drv = self.driver(new_target)
+        expected_identity = slot.identity
+        slot.target = new_target
+        try:
+            if not new_drv.probe_after_deploy:
+                probe = new_drv.probe(slot.node_id)
+                log_event("handoff_probe", node_id=slot.node_id, target=new_target, result=probe)
+                if not probe.get("pass"):
+                    raise DriverError(f"reserve probe failed: {probe}")
+            new_drv.deploy(slot.node_id, self.slot_env(slot.node_id))
+            if new_drv.probe_after_deploy:
+                probe = new_drv.probe(slot.node_id)
+                log_event("handoff_probe", node_id=slot.node_id, target=new_target, result=probe)
+                if not probe.get("pass"):
+                    raise DriverError(f"reserve probe after deploy failed: {probe}")
+            if not self.wait_ready(slot):
+                raise DriverError("new target not ready")
+            self._capture_identity(slot)
+            if new_drv.has_tequilapi and expected_identity and slot.identity != expected_identity:
+                raise DriverError(f"identity mismatch after handoff: {slot.identity} != {expected_identity}")
+            slot.started_at = time.time()
+            slot.degraded_since = None
+            slot.lease_expiry = time.time() + self.cfg.lock_ttl
+            self.locks.refresh(slot.node_id, slot.lease_id) if slot.lease_id else None
+            self._save_state()
+            log_event("handoff_done", node_id=slot.node_id, target=new_target, identity=slot.identity)
+            return True
+        except Exception as exc:
+            log_event("handoff_failed", node_id=slot.node_id, new=new_target, error=str(exc))
+            self._escalate(f"handoff:{slot.node_id}", f"{new_target}: {exc}")
+            try:
+                new_drv.stop(slot.node_id)
+            except Exception:
+                pass
+            # Roll back to the old target so the slot keeps running.
+            if old_target:
+                slot.target = old_target
+                try:
+                    old_drv.deploy(slot.node_id, self.slot_env(slot.node_id))
+                    self.wait_ready(slot)
+                except Exception as rollback_exc:
+                    log_event("handoff_rollback_failed", node_id=slot.node_id, error=str(rollback_exc))
+            self._save_state()
+            return False
+
+    # ----- monitoring -----
+    def poll_slot(self, slot: Slot):
+        if not slot.target:
+            for target in self.cfg.targets:
+                if self.start_slot(slot, target):
+                    break
+            return
+        drv = self.driver(slot.target)
+        if slot.lease_id and not self.locks.refresh(slot.node_id, slot.lease_id):
+            log_event("lock_lost", node_id=slot.node_id, target=slot.target)
+        running = False
+        health = nat = beneficiary = services = None
+        quality = 0
+        try:
+            running = drv.is_running(slot.node_id)
+            if running and drv.has_tequilapi:
+                health = drv.api_get(slot.node_id, "/healthcheck")
+                nat = drv.api_get(slot.node_id, "/nat/type")
+                ids = drv.api_get(slot.node_id, "/identities")
+                if not slot.identity and isinstance(ids, dict):
+                    items = ids.get("identities") or []
+                    if items:
+                        slot.identity = items[0].get("id", "")
+                if slot.identity:
+                    beneficiary = drv.api_get(slot.node_id, f"/identities/{slot.identity}/beneficiary-status")
+                services = drv.api_get(slot.node_id, "/services")
+                active_services = 0
+                if isinstance(services, list):
+                    active_services = sum(1 for s in services
+                                          if isinstance(s, dict) and str(s.get("status", "")).lower() == "running")
+                health_ok = isinstance(health, dict) and "_error" not in health
+                quality = 1 if (health_ok and active_services > 0) else 0
+            elif running:
+                quality = 1  # SDK client on Akash: lease active, no TequilAPI
+        except Exception as exc:
+            log_event("poll_error", node_id=slot.node_id, target=slot.target, error=str(exc)[:300])
+            quality = 0
+        log_event("poll", node_id=slot.node_id, target=slot.target, running=running, quality=quality,
+                  health=health, nat=nat, beneficiary_status=beneficiary,
+                  services=services if isinstance(services, list) else services,
+                  lock_ttl=self.locks.ttl_remaining(slot.node_id))
+        self._save_state()
+
+        # A full node with 0 MYST logs FREE_REG_LIMIT when registration is
+        # rejected by the free subsidy limit / IP filter. Do not restart-loop:
+        # switch the slot to another target (or a fresh zero-flight deployment).
+        free_reg_blocked = False
+        if quality == 0 and drv.has_tequilapi:
+            try:
+                free_reg_blocked = "FREE_REG_LIMIT" in drv.logs(slot.node_id, 120)
+            except Exception:
+                pass
+        if free_reg_blocked:
+            log_event("free_reg_limit_detected", node_id=slot.node_id, target=slot.target)
+
+        # Degradation self-heal -> handoff
+        if quality == 0:
+            if slot.degraded_since is None:
+                slot.degraded_since = time.time()
+            degraded_for = time.time() - slot.degraded_since
+            if free_reg_blocked or degraded_for > self.cfg.degraded_seconds:
+                reason = "FREE_REG_LIMIT" if free_reg_blocked else f"quality=0 for {int(degraded_for)}s"
+                log_event("degraded_escalation", node_id=slot.node_id, degraded_for=int(degraded_for),
+                          reason=reason)
+                if self.cfg.zero_flight:
+                    self._replace_slot(slot, reason)
+                    slot.degraded_since = None
+                    return
+                healed = False
+                if not free_reg_blocked:
+                    try:
+                        drv.restart(slot.node_id)
+                        if self.wait_ready(slot):
+                            healed = True
+                    except Exception as exc:
+                        log_event("self_heal_restart_failed", node_id=slot.node_id, error=str(exc))
+                if healed:
+                    slot.degraded_since = None
+                else:
+                    self.handoff(slot, reason)
+                    slot.degraded_since = None
+        else:
+            slot.degraded_since = None
+
+        # Zero-flight trial rotation: raise the replacement before the 24h trial
+        # window ends, confirm it is active, then close the old deployment.
+        if self.cfg.zero_flight and slot.target and slot.started_at:
+            rotate_after = max(60, self.cfg.trial_ttl - self.cfg.handoff_lead_seconds)
+            age = time.time() - slot.started_at
+            if age >= rotate_after:
+                self.zero_flight_rotate(
+                    slot, f"trial window age {int(age)}s >= {int(rotate_after)}s")
+                return
+
+        # TTL rotation: build a fresh reserve before lock expiry.
+        remaining = self.locks.ttl_remaining(slot.node_id)
+        if remaining and remaining < self.cfg.handoff_lead and self._reserve_target(slot):
+            self.handoff(slot, f"lock ttl {remaining}s < {self.cfg.handoff_lead}s")
+
+    def run_once(self):
+        for slot in self.slots:
+            self.poll_slot(slot)
+
+    def run_forever(self):
+        log_event("orchestrator_start", slots=[s.node_id for s in self.slots], targets=self.cfg.targets)
+        while not self._stop:
+            try:
+                self.run_once()
+            except Exception as exc:
+                log_event("loop_error", error=str(exc))
+                self._escalate("loop", str(exc))
+            started = time.time()
+            while time.time() - started < self.cfg.poll_interval and not self._stop:
+                time.sleep(1)
+        log_event("orchestrator_stop")
+
+    def stop(self):
+        self._stop = True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="MystNodes pool orchestrator")
+    ap.add_argument("--slots", type=int, default=None, help="number of serial slots (node-01..node-N)")
+    ap.add_argument("--targets", default="", help="comma-separated driver targets, e.g. docker:local,oracle:main,akash:one")
+    ap.add_argument("--once", action="store_true", help="run one poll/start cycle and exit")
+    ap.add_argument("--status", action="store_true", help="print persisted slot state")
+    ap.add_argument("--handoff", default="", help="force handoff of the given node id to the reserve")
+    ap.add_argument("--probe-only", action="store_true", help="probe the first target and exit")
+    ap.add_argument("--zero-flight", action="store_true",
+                    help="zero-balance mode: akash-console driver + SDK image, rotate every TRIAL_TTL_SECONDS")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="validate configuration and print the plan without network calls")
+    args = ap.parse_args()
+
+    # ~/.env is the operator secret store; repo .env is optional. Existing env wins.
+    load_env_file("~/.env")
+    load_env_file(os.path.join(os.path.dirname(HERE), ".env"))
+
+    cfg = Config(dry_run=args.dry_run)
+    if args.slots:
+        cfg.slots = args.slots
+    if args.targets:
+        cfg.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if args.zero_flight:
+        cfg.zero_flight = True
+        if not args.targets:
+            cfg.targets = ["akash-console:zero"]
+        cfg.trial_ttl = int(os.environ.get("TRIAL_TTL_SECONDS", "79200"))
+        cfg.handoff_lead_seconds = int(os.environ.get("HANDOFF_LEAD_SECONDS", "1800"))
+
+    orch = Orchestrator(cfg)
+
+    if args.dry_run:
+        missing = []
+        if not cfg.sdk_image:
+            missing.append("SDK_IMAGE")
+        if not cfg.sdk_token:
+            missing.append("MYST_SDK_TOKEN")
+        if not cfg.akash_api_key:
+            missing.append("AKASH_API_KEY")
+        if not cfg.state_key or cfg.state_key == "DRY_RUN_PLACEHOLDER_STATE_KEY":
+            missing.append("STATE_KEY")
+        plan = {
+            "mode": "zero-flight" if cfg.zero_flight else "standard",
+            "dry_run": True,
+            "network_calls": 0,
+            "targets": cfg.targets,
+            "slots": [s.node_id for s in orch.slots],
+            "driver": "akash-console",
+            "sdk_image": cfg.sdk_image,
+            "beneficiary": cfg.beneficiary,
+            "akash_console_url": cfg.akash_console_url,
+            "akash_api_key_set": bool(cfg.akash_api_key),
+            "akash_organization_id_set": bool(cfg.akash_organization_id),
+            "myst_sdk_token_set": bool(cfg.sdk_token),
+            "state_key_set": cfg.state_key != "DRY_RUN_PLACEHOLDER_STATE_KEY",
+            "state_key_format": ("age-identity" if cfg.state_key.upper().startswith("AGE-SECRET-KEY-1")
+                                 else "passphrase->age (PBKDF2-HMAC-SHA256)"),
+            "trial_ttl_seconds": cfg.trial_ttl,
+            "handoff_lead_seconds": cfg.handoff_lead_seconds,
+            "rotate_after_seconds": max(60, cfg.trial_ttl - cfg.handoff_lead_seconds),
+            "bid_timeout_seconds": cfg.akash_bid_timeout,
+            "lease_retries": cfg.akash_lease_retries,
+            "allow_free_reg_fallback": cfg.allow_free_reg_fallback,
+            "missing": missing,
+        }
+        target = cfg.targets[0] if cfg.targets else ""
+        if target.startswith("akash-console") and cfg.sdk_image:
+            try:
+                drv = orch.driver(target)
+                env = orch.slot_env(orch.slots[0].node_id)
+                plan["sdl_preview_redacted"] = drv.render_sdl(orch.slots[0].node_id, env, redact=True)
+            except Exception as exc:
+                plan["sdl_preview_error"] = str(exc)
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if args.status:
+        print(json.dumps({s.node_id: s.to_dict() for s in orch.slots}, indent=2))
+        return 0
+    if args.probe_only:
+        target = cfg.targets[0]
+        print(json.dumps(orch.driver(target).probe("node-01"), indent=2))
+        return 0
+    if args.handoff:
+        for slot in orch.slots:
+            if slot.node_id == args.handoff:
+                return 0 if orch.handoff(slot, "manual") else 1
+        print(f"unknown slot {args.handoff}", file=sys.stderr)
+        return 2
+    if args.once:
+        orch.run_once()
+        return 0
+
+    def _sig(_signum, _frame):
+        orch.stop()
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+    orch.run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

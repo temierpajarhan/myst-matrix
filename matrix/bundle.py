@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Encrypted state-bundle helper used by entrypoint.sh.
+
+Usage:
+  bundle.py pull  -> download + decrypt STATE_URL into TMPFS_DIR
+  bundle.py push  -> encrypt + upload TMPFS_DIR to STATE_PUSH_URL
+  bundle.py recipient -> print age recipient derived from STATE_KEY
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import storage  # noqa: E402
+
+STATE_URL = os.environ.get("STATE_URL", "").strip()
+STATE_PUSH_URL = os.environ.get("STATE_PUSH_URL", "").strip()
+TMPFS_DIR = os.environ.get("TMPFS_DIR", "/var/lib/mysterium-node")
+
+EXCLUDES = [
+    "./logs",
+    "./.keystore_pass",
+    "./.tequilapi_pass",
+    "./*.age",
+    "./*.tmp",
+]
+
+
+def _tar_zstd_pack(src_dir: str, dst_tar_zst: str) -> None:
+    try:
+        os.remove(dst_tar_zst)
+    except FileNotFoundError:
+        pass
+    cmd = ["tar", "-C", src_dir]
+    for pattern in EXCLUDES:
+        cmd.append(f"--exclude={pattern}")
+    cmd += ["-cf", "-", "."]
+    p_tar = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    p_zstd = subprocess.Popen(["zstd", "-q", "-f", "-o", dst_tar_zst], stdin=p_tar.stdout)
+    p_tar.stdout.close()
+    zstd_rc = p_zstd.wait()
+    tar_rc = p_tar.wait()
+    if tar_rc != 0 or zstd_rc != 0:
+        raise RuntimeError(f"tar/zstd pack failed (tar={tar_rc} zstd={zstd_rc})")
+
+
+def _tar_zstd_unpack(src_tar_zst: str, dst_dir: str) -> None:
+    os.makedirs(dst_dir, exist_ok=True)
+    p_zstd = subprocess.Popen(["zstd", "-d", "-c", src_tar_zst], stdout=subprocess.PIPE)
+    p_tar = subprocess.Popen(["tar", "-C", dst_dir, "-xf", "-"], stdin=p_zstd.stdout)
+    p_zstd.stdout.close()
+    tar_rc = p_tar.wait()
+    zstd_rc = p_zstd.wait()
+    if tar_rc != 0 or zstd_rc != 0:
+        raise RuntimeError(f"tar/zstd unpack failed (tar={tar_rc} zstd={zstd_rc})")
+
+
+def pull() -> int:
+    if not STATE_URL:
+        print("STATE_URL is not set; nothing to restore", file=sys.stderr)
+        return 0
+    identity = storage.resolve_identity()
+    fd, enc = tempfile.mkstemp(prefix="state-", suffix=".age")
+    os.close(fd)
+    fd2, tar_zst = tempfile.mkstemp(prefix="state-", suffix=".tar.zst")
+    os.close(fd2)
+    try:
+        storage.download(STATE_URL, enc)
+        storage.decrypt(enc, tar_zst, identity)
+        _tar_zstd_unpack(tar_zst, TMPFS_DIR)
+        print(f"state restored from {STATE_URL}", file=sys.stderr)
+        return 0
+    finally:
+        for path in (enc, tar_zst):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+def push() -> int:
+    if not STATE_PUSH_URL:
+        print("STATE_PUSH_URL is not set; nothing to push", file=sys.stderr)
+        return 1
+    identity = storage.resolve_identity()
+    fd, tar_zst = tempfile.mkstemp(prefix="state-", suffix=".tar.zst")
+    os.close(fd)
+    fd2, enc = tempfile.mkstemp(prefix="state-", suffix=".age")
+    os.close(fd2)
+    try:
+        _tar_zstd_pack(TMPFS_DIR, tar_zst)
+        storage.encrypt(tar_zst, enc, identity)
+        dest = storage.upload(enc, STATE_PUSH_URL)
+        print(f"state pushed to {dest}", file=sys.stderr)
+        return 0
+    finally:
+        for path in (tar_zst, enc):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "pull"
+    try:
+        if command == "pull":
+            sys.exit(pull())
+        if command == "push":
+            sys.exit(push())
+        if command == "recipient":
+            print(storage.derive_recipient(storage.resolve_identity()))
+            sys.exit(0)
+    except Exception as exc:
+        print(f"bundle {command} failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print("usage: bundle.py [pull|push|recipient]", file=sys.stderr)
+    sys.exit(2)

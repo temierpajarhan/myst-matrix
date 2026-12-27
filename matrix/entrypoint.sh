@@ -1,0 +1,633 @@
+#!/bin/sh
+# Full Mysterium node entrypoint. Strictly POSIX sh (Alpine ash compatible).
+# Secrets live in RAM only: passwords are derived deterministically with
+# HMAC-SHA256(STATE_KEY, "<purpose>:<NODE_ID>")[:32].
+set -eu
+umask 077
+
+BENEFICIARY="${BENEFICIARY:-0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5}"
+STATE_KEY="${STATE_KEY:-}"
+if [ -z "$STATE_KEY" ] && [ -n "${STATE_KEY_FILE:-}" ] && [ -f "${STATE_KEY_FILE}" ]; then
+  STATE_KEY="$(cat "${STATE_KEY_FILE}")"
+fi
+if [ -z "$STATE_KEY" ] && [ -n "${STATE_KEY_B64:-}" ]; then
+  STATE_KEY="$(printf '%s' "${STATE_KEY_B64}" | base64 -d)"
+fi
+
+STATE_URL="${STATE_URL:-}"
+STATE_PUSH_URL="${STATE_PUSH_URL:-}"
+BENEFICIARY="${BENEFICIARY}"
+TEQUILAPI_USER="${TEQUILAPI_USER:-myst}"
+IDENTITY_ADDRESS="${IDENTITY_ADDRESS:-}"
+RPC_PROXY="${RPC_PROXY:-}"
+MMN_API_KEY="${MMN_API_KEY:-}"
+ALLOW_FREE_REG_FALLBACK="${ALLOW_FREE_REG_FALLBACK:-0}"
+BACKUP_INTERVAL="${BACKUP_INTERVAL:-300}"
+TMPFS_DIR="${TMPFS_DIR:-/var/lib/mysterium-node}"
+BUNDLE_HELPER="/opt/matrix/bundle.py"
+PROBE_HELPER="/opt/matrix/probe.py"
+NODE_CFG="/opt/matrix/nodecfg.py"
+CONFIG_FILE="$TMPFS_DIR/config-mainnet.toml"
+export STATE_KEY TMPFS_DIR
+
+log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+die() { log "FATAL: $*"; exit 1; }
+
+# ---------- probe-only mode (runs inside candidate, needs no STATE_KEY) ----------
+if [ "${PROBE_ONLY:-0}" = "1" ]; then
+  export NATS_HOST="${NATS_HOST:-broker.mysterium.network}"
+  export STUN_SERVER="${STUN_SERVER:-stun.l.google.com}"
+  export STUN_PORT="${STUN_PORT:-19302}"
+  export RPC_PROXY="${RPC_PROXY:-}"
+  exec python3 "$PROBE_HELPER"
+fi
+
+: "${STATE_KEY:?STATE_KEY is required}"
+
+# ---------- NODE_ID + deterministic KDF passwords (RAM only) ----------
+NODE_ID="$(STATE_KEY="$STATE_KEY" NODE_ID="${NODE_ID:-}" python3 "$NODE_CFG" node-id)"
+export NODE_ID
+log "NODE_ID=$NODE_ID"
+
+valid_pass() {
+  [ -n "$1" ] && [ "$1" != "mystberry" ] && [ "$1" != "changeme" ] && [ "${#1}" -ge 24 ]
+}
+
+KEYSTORE_PASS="${KEYSTORE_PASS:-}"
+if ! valid_pass "$KEYSTORE_PASS"; then
+  KEYSTORE_PASS="$(STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" python3 "$NODE_CFG" password keystore)"
+  log "KEYSTORE_PASS derived from STATE_KEY+NODE_ID (RAM)"
+else
+  log "KEYSTORE_PASS supplied via env"
+fi
+TEQUILAPI_PASS="${TEQUILAPI_PASS:-}"
+if ! valid_pass "$TEQUILAPI_PASS"; then
+  TEQUILAPI_PASS="$(STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" python3 "$NODE_CFG" password tequilapi)"
+  log "TEQUILAPI_PASS derived from STATE_KEY+NODE_ID (RAM)"
+else
+  log "TEQUILAPI_PASS supplied via env"
+fi
+
+# ---------- tmpfs-only state directory ----------
+mkdir -p "$TMPFS_DIR"
+is_tmpfs=0
+if grep -q " $TMPFS_DIR tmpfs " /proc/mounts 2>/dev/null; then
+  is_tmpfs=1
+fi
+if [ "$is_tmpfs" = "0" ]; then
+  if mount -t tmpfs -o size=256M,mode=0700 tmpfs "$TMPFS_DIR" 2>/dev/null; then
+    is_tmpfs=1
+  fi
+fi
+if [ "$is_tmpfs" = "0" ]; then
+  if [ "${ALLOW_DISK_STATE:-0}" = "1" ]; then
+    log "WARNING: $TMPFS_DIR is not tmpfs (ALLOW_DISK_STATE=1)"
+  else
+    die "$TMPFS_DIR is not tmpfs; mount with --mount type=tmpfs,destination=$TMPFS_DIR"
+  fi
+fi
+
+# ---------- restore encrypted state bundle ----------
+if [ -n "$STATE_URL" ]; then
+  log "restoring state from $STATE_URL"
+  if ! STATE_URL="$STATE_URL" STATE_KEY="$STATE_KEY" TMPFS_DIR="$TMPFS_DIR" \
+      python3 "$BUNDLE_HELPER" pull; then
+    log "restore failed; starting with fresh state"
+  fi
+fi
+
+# Never keep legacy password files on disk/tmpfs (old versions wrote these).
+rm -f "$TMPFS_DIR/.keystore_pass" "$TMPFS_DIR/.tequilapi_pass"
+
+# ---------- TLS trust for rpc-proxy (self-signed CA) ----------
+if [ -n "${RPC_PROXY_CA_CERT:-}" ]; then
+  mkdir -p /usr/local/share/ca-certificates
+  ca_out=/usr/local/share/ca-certificates/rpc-proxy-ca.crt
+  if [ -f "$RPC_PROXY_CA_CERT" ]; then
+    cp "$RPC_PROXY_CA_CERT" "$ca_out"
+  else
+    case "$RPC_PROXY_CA_CERT" in
+      *"BEGIN CERTIFICATE"*) printf '%s\n' "$RPC_PROXY_CA_CERT" > "$ca_out" ;;
+      *) printf '%s' "$RPC_PROXY_CA_CERT" | base64 -d > "$ca_out" 2>/dev/null \
+           || printf '%s\n' "$RPC_PROXY_CA_CERT" > "$ca_out" ;;
+    esac
+  fi
+  chmod 644 "$ca_out" 2>/dev/null || true
+  if command -v update-ca-certificates >/dev/null 2>&1; then
+    update-ca-certificates >/dev/null 2>&1 || log "update-ca-certificates failed"
+  fi
+  log "rpc-proxy CA installed into system trust store"
+fi
+
+# ---------- write user config BEFORE myst starts (rpcl2 + auth password) ----------
+if ! STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" RPC_PROXY="$RPC_PROXY" \
+    TEQUILAPI_USER="$TEQUILAPI_USER" TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+    MMN_API_KEY="$MMN_API_KEY" python3 "$NODE_CFG" write-config "$CONFIG_FILE"; then
+  die "failed to write $CONFIG_FILE"
+fi
+log "config written: rpcl2=${RPC_PROXY:-<default>} tequilapi=127.0.0.1:4050"
+
+# Seed nodeui-pass so myst never initializes the default 'mystberry' password.
+if STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+    python3 "$NODE_CFG" write-passfile "$TMPFS_DIR"; then
+  log "nodeui-pass seeded with derived TequilAPI password"
+else
+  log "WARNING: could not seed nodeui-pass (bcrypt missing)"
+fi
+
+# ---------- helpers ----------
+TEQUILAPI="http://127.0.0.1:4050"
+
+api_health() {
+  python3 - <<'PY'
+import sys, urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:4050/healthcheck", timeout=4) as r:
+        sys.exit(0 if r.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+wait_health() {
+  _i=0
+  while [ "$_i" -lt 60 ]; do
+    if api_health; then return 0; fi
+    if [ -n "${MYST_PID:-}" ] && ! kill -0 "$MYST_PID" 2>/dev/null; then
+      log "myst exited before TequilAPI became healthy"
+      return 1
+    fi
+    sleep 2
+    _i=$((_i + 1))
+  done
+  log "TequilAPI healthcheck timeout"
+  return 1
+}
+
+# Checks that rpc-proxy answers a real JSON-RPC eth_chainId over TLS.
+rpc_check() {
+  RPC_PROXY="$RPC_PROXY" python3 - <<'PY'
+import json, os, sys, urllib.request
+base = os.environ.get("RPC_PROXY", "").strip()
+if not base:
+    sys.exit(0)
+payload = json.dumps({"jsonrpc": "2.0", "method": "eth_chainId", "params": [], "id": 1}).encode()
+candidates = [base.rstrip("/") + "/", base.rstrip("/") + "/rpc", base]
+seen = set()
+for url in candidates:
+    if url in seen:
+        continue
+    seen.add(url)
+    try:
+        req = urllib.request.Request(url, data=payload,
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = json.loads(r.read())
+        result = body.get("result") if isinstance(body, dict) else None
+        if isinstance(result, str) and result.startswith("0x"):
+            print(f"rpc-proxy ok: chainId={result} via {url}", file=sys.stderr)
+            sys.exit(0)
+    except Exception as exc:
+        print(f"rpc-proxy attempt {url} failed: {exc}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
+wait_rpc() {
+  [ -n "$RPC_PROXY" ] || return 0
+  _i=0
+  while [ "$_i" -lt 20 ]; do
+    if rpc_check 2>/dev/null; then return 0; fi
+    sleep 3
+    _i=$((_i + 1))
+  done
+  return 1
+}
+
+# Creates/selects identity and unlocks it with KEYSTORE_PASS. Prints identity on success.
+ensure_identity() {
+  KEYSTORE_PASS="$KEYSTORE_PASS" IDENTITY_ADDRESS="$IDENTITY_ADDRESS" TEQUILAPI="$TEQUILAPI" \
+  python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+want = os.environ.get("IDENTITY_ADDRESS", "").strip()
+pw = os.environ["KEYSTORE_PASS"]
+
+def call(method, path, data=None, timeout=30):
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(base + path, data=body,
+                                 headers={"Content-Type": "application/json"}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw) if raw else {}
+        except Exception:
+            payload = {"raw": raw.decode("utf-8", "replace")[:200]}
+        return exc.code, payload
+
+def list_ids():
+    status, body = call("GET", "/identities")
+    if status != 200:
+        return []
+    ids = body.get("identities") if isinstance(body, dict) else body
+    out = []
+    for item in ids or []:
+        if isinstance(item, dict) and item.get("id"):
+            out.append(item["id"])
+        elif isinstance(item, str):
+            out.append(item)
+    return out
+
+ident = want or next(iter(list_ids()), "")
+if not ident:
+    status, body = call("POST", "/identities", {"passphrase": pw}, timeout=60)
+    if status not in (200, 201) or not isinstance(body, dict) or not body.get("id"):
+        print(f"identity create failed: status={status} body={body}", file=sys.stderr)
+        sys.exit(1)
+    ident = body["id"]
+    print(f"created identity {ident}", file=sys.stderr)
+
+status, body = call("PUT", f"/identities/{ident}/unlock", {"passphrase": pw})
+if status not in (200, 204):
+    print(f"unlock failed for {ident}: status={status} body={body}", file=sys.stderr)
+    sys.exit(1)
+print(f"identity {ident} unlocked", file=sys.stderr)
+print(ident)
+PY
+}
+
+# Returns 0 if identity is registered on-chain, 1 otherwise.
+is_registered() {
+  IDENTITY_ADDRESS="$1" TEQUILAPI="$TEQUILAPI" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+ident = os.environ["IDENTITY_ADDRESS"]
+try:
+    with urllib.request.urlopen(f"{base}/identities/{ident}/registration", timeout=15) as r:
+        body = json.loads(r.read() or b"{}")
+    sys.exit(0 if body.get("registered") else 1)
+except Exception as exc:
+    print(f"registration status error: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Registers identity with BENEFICIARY.
+# Exit codes: 0 = accepted (200/202), 42 = FREE_REG_LIMIT (free subsidy limit /
+# IP filter rejection), 1 = any other failure (safe to retry).
+register_identity() {
+  IDENTITY_ADDRESS="$1" BENEFICIARY="$BENEFICIARY" TEQUILAPI="$TEQUILAPI" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+ident = os.environ["IDENTITY_ADDRESS"]
+benef = os.environ["BENEFICIARY"]
+FREE_REG_PATTERNS = (
+    "free", "subsid", "eligib", "limit", "quota", "exceeded", "insufficient",
+    "not enough", "not allowed", "forbidden", "blocked", "rejected",
+    "ip filter", "ip address", "already registered", "rate limit",
+)
+payload = json.dumps({"beneficiary": benef}).encode()
+req = urllib.request.Request(f"{base}/identities/{ident}/register", data=payload,
+                             headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=90) as r:
+        print(f"register accepted: HTTP {r.status}", file=sys.stderr)
+        sys.exit(0 if r.status in (200, 202) else 1)
+except urllib.error.HTTPError as exc:
+    raw = exc.read().decode("utf-8", "replace")
+    low = raw.lower()
+    print(f"register failed: HTTP {exc.code} {raw[:500]}", file=sys.stderr)
+    in_progress = exc.code == 422 and ("in progress" in low or "progress" in low)
+    if not in_progress and (exc.code in (402, 429) or any(p in low for p in FREE_REG_PATTERNS)):
+        print(f"FREE_REG_LIMIT: registration rejected: HTTP {exc.code} {raw[:300]}", file=sys.stderr)
+        sys.exit(42)
+    sys.exit(1)
+except Exception as exc:
+    print(f"register error: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Verifies real payout binding: on-chain /identities/<id>/beneficiary and
+# /identities/<id>/beneficiary-status (+ myst cli fallback).
+verify_beneficiary() {
+  IDENTITY_ADDRESS="$1" BENEFICIARY="$BENEFICIARY" TEQUILAPI="$TEQUILAPI" python3 - <<'PY'
+import json, os, subprocess, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+ident = os.environ["IDENTITY_ADDRESS"]
+want = os.environ["BENEFICIARY"].lower()
+
+def get_json(path):
+    try:
+        with urllib.request.urlopen(base + path, timeout=20) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    except Exception:
+        return 0, {}
+
+matched = False
+status, body = get_json(f"/identities/{ident}/beneficiary")
+current = str(body.get("beneficiary", "")) if isinstance(body, dict) else ""
+if current.lower() == want:
+    print(f"beneficiary bound on-chain: {current}", file=sys.stderr)
+    matched = True
+
+status2, changes = get_json(f"/identities/{ident}/beneficiary-status")
+state = str(changes.get("state", "")).lower() if isinstance(changes, dict) else ""
+change_to = str(changes.get("change_to", "")).lower() if isinstance(changes, dict) else ""
+err = changes.get("error", "") if isinstance(changes, dict) else ""
+print(f"beneficiary-status: http={status2} state={state!r} change_to={change_to!r} error={err!r}",
+      file=sys.stderr)
+if not matched and state == "completed" and change_to == want and not err:
+    print("beneficiary change completed on-chain", file=sys.stderr)
+    matched = True
+if state == "pending" and change_to == want:
+    print("beneficiary change pending on-chain", file=sys.stderr)
+
+if not matched:
+    # Fallback: myst cli identities beneficiary-status <id>
+    try:
+        out = subprocess.run(
+            ["myst", "cli", "--tequilapi.address", "127.0.0.1", "--tequilapi.port", "4050",
+             "identities", "beneficiary-status", ident],
+            capture_output=True, text=True, timeout=30)
+        cli_out = (out.stdout or "") + (out.stderr or "")
+        for token in cli_out.replace("\n", " ").split():
+            if token.lower().strip(",.") == want:
+                print("beneficiary bound (myst cli)", file=sys.stderr)
+                matched = True
+                break
+        if not matched:
+            print(f"myst cli beneficiary-status: {cli_out.strip()[:300]}", file=sys.stderr)
+    except Exception as exc:
+        print(f"myst cli fallback unavailable: {exc}", file=sys.stderr)
+
+sys.exit(0 if matched else 1)
+PY
+}
+
+# Asks the node to change the payout address (async on-chain tx).
+request_beneficiary_change() {
+  [ -n "$BENEFICIARY" ] || return 1
+  IDENTITY_ADDRESS="$1" BENEFICIARY="$BENEFICIARY" TEQUILAPI="$TEQUILAPI" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+ident = os.environ["IDENTITY_ADDRESS"]
+payload = json.dumps({"beneficiary": os.environ["BENEFICIARY"]}).encode()
+req = urllib.request.Request(f"{base}/identities/{ident}/beneficiary", data=payload,
+                             headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        print(f"beneficiary change request accepted: HTTP {r.status}", file=sys.stderr)
+        sys.exit(0 if r.status in (200, 202) else 1)
+except urllib.error.HTTPError as exc:
+    print(f"beneficiary change failed: HTTP {exc.code} {exc.read().decode('utf-8','replace')[:300]}", file=sys.stderr)
+except Exception as exc:
+    print(f"beneficiary change error: {exc}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
+set_mmn() {
+  [ -n "$MMN_API_KEY" ] || return 0
+  MMN_API_KEY="$MMN_API_KEY" TEQUILAPI="$TEQUILAPI" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+base = os.environ["TEQUILAPI"]
+key = os.environ["MMN_API_KEY"]
+payload = json.dumps({"api_key": key}).encode()
+req = urllib.request.Request(base + "/mmn/api-key", data=payload,
+                             headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        print(f"mmn api-key set: HTTP {r.status}", file=sys.stderr)
+        sys.exit(0)
+except urllib.error.HTTPError as exc:
+    print(f"mmn set failed: HTTP {exc.code} {exc.read().decode('utf-8','replace')[:300]}", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f"mmn set error: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+push_state() {
+  _reason="$1"
+  if [ -z "$STATE_PUSH_URL" ]; then
+    log "STATE_PUSH_URL unset; skip push ($_reason)"
+    return 0
+  fi
+  _attempt=1
+  while [ "$_attempt" -le 3 ]; do
+    if STATE_URL="$STATE_URL" STATE_PUSH_URL="$STATE_PUSH_URL" STATE_KEY="$STATE_KEY" \
+        TMPFS_DIR="$TMPFS_DIR" python3 "$BUNDLE_HELPER" push >/dev/null 2>&1; then
+      log "state-bundle pushed ($_reason)"
+      return 0
+    fi
+    log "state-bundle push failed ($_reason) attempt $_attempt"
+    _attempt=$((_attempt + 1))
+    sleep 2
+  done
+  if [ -n "${GEMINI_API_KEY:-}" ] && [ -f /opt/matrix/gemini_advisor.py ]; then
+    python3 /opt/matrix/gemini_advisor.py "state-bundle push failed after 3 attempts ($_reason)" \
+      /opt/matrix/bundle.py >/dev/null 2>&1 || true
+  fi
+  return 1
+}
+
+launch_myst() {
+  MYST_BIN="${MYST_BIN:-/usr/bin/myst}"
+  [ -x "$MYST_BIN" ] || MYST_BIN="$(command -v myst)"
+  cd "$TMPFS_DIR"
+  set -- \
+    --agreed-terms-and-conditions \
+    --tequilapi.address=127.0.0.1 \
+    --tequilapi.port=4050 \
+    --config-dir="$TMPFS_DIR" \
+    --data-dir="$TMPFS_DIR" \
+    --log-dir="$TMPFS_DIR/logs" \
+    --firewall.protected.networks=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,100.64.0.0/10,169.254.0.0/16 \
+    --udp.ports=23000:23029
+  if [ -n "$RPC_PROXY" ]; then
+    set -- "$@" --ether.client.rpcl2="$RPC_PROXY"
+  fi
+  OS_DIR_DATA="$TMPFS_DIR" OS_DIR_CONFIG="$TMPFS_DIR" "$MYST_BIN" "$@" daemon &
+  MYST_PID=$!
+  log "myst started pid=$MYST_PID"
+}
+
+NEED_UNLOCK=1
+NEED_REGISTER=1
+NEED_BENEFICIARY=1
+REGISTER_ACCEPTED=0
+BENEFICIARY_REQUESTED=0
+MMN_SET=0
+FREE_REG_BLOCKED=0
+
+init_node() {
+  if [ "$NEED_UNLOCK" = "1" ]; then
+    if ! IDENTITY_ADDRESS="$(ensure_identity)"; then
+      log "identity init failed; will retry"
+      return 1
+    fi
+    NEED_UNLOCK=0
+    # Immediate checkpoint right after confirmed unlock.
+    push_state "post-unlock" || true
+  fi
+
+  if [ "$NEED_REGISTER" = "1" ]; then
+    if [ "$FREE_REG_BLOCKED" = "1" ]; then
+      # FREE_REG_LIMIT was already reported; do not loop register, keep myst.db
+      # clean for a graceful stop/handoff and let the orchestrator switch the slot.
+      return 0
+    fi
+    if is_registered "$IDENTITY_ADDRESS"; then
+      log "identity $IDENTITY_ADDRESS already registered"
+      NEED_REGISTER=0
+    elif [ "$REGISTER_ACCEPTED" = "1" ]; then
+      log "registration accepted earlier; waiting for on-chain confirmation"
+    else
+      if [ -n "$RPC_PROXY" ]; then
+        if ! wait_rpc; then
+          log "rpc-proxy unhealthy; skipping register (prevents myst.db InProgress lock)"
+          return 2
+        fi
+      fi
+      if register_identity "$IDENTITY_ADDRESS"; then
+        _reg_rc=0
+      else
+        _reg_rc=$?
+      fi
+      if [ "$_reg_rc" = "0" ]; then
+        REGISTER_ACCEPTED=1
+        # Immediate checkpoint right after accepted registration.
+        push_state "post-register" || true
+      elif [ "$_reg_rc" = "42" ]; then
+        if [ "$ALLOW_FREE_REG_FALLBACK" = "1" ]; then
+          FREE_REG_BLOCKED=1
+          log "FREE_REG_LIMIT: registration rejected by free subsidy limit / IP filter; signaling orchestrator to switch slot"
+          _ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf '%s FREE_REG_LIMIT\n' "$_ts" > "$TMPFS_DIR/free_reg_limit" 2>/dev/null || true
+          push_state "free-reg-limit" || true
+          return 0
+        fi
+        log "FREE_REG_LIMIT: registration limit hit (ALLOW_FREE_REG_FALLBACK=0); will retry"
+        return 2
+      else
+        log "registration not accepted yet; will retry"
+        return 2
+      fi
+    fi
+  fi
+
+  # Verify real payout binding via /beneficiary-status + /beneficiary (not /identities).
+  if [ "$NEED_BENEFICIARY" = "1" ] && { [ "$NEED_REGISTER" = "0" ] || [ "$REGISTER_ACCEPTED" = "1" ]; }; then
+    if [ -n "$RPC_PROXY" ] && ! rpc_check 2>/dev/null; then
+      log "rpc-proxy unhealthy; skipping beneficiary verification"
+      return 2
+    fi
+    if verify_beneficiary "$IDENTITY_ADDRESS"; then
+      log "beneficiary verified: $BENEFICIARY"
+      NEED_BENEFICIARY=0
+      push_state "post-beneficiary" || true
+    elif [ "$BENEFICIARY_REQUESTED" = "0" ] && [ "$NEED_REGISTER" = "0" ]; then
+      if request_beneficiary_change "$IDENTITY_ADDRESS"; then
+        BENEFICIARY_REQUESTED=1
+      fi
+    else
+      log "beneficiary not confirmed yet; will re-verify"
+    fi
+  fi
+
+  if [ "$MMN_SET" = "0" ] && [ -n "$MMN_API_KEY" ] && [ "$NEED_UNLOCK" = "0" ] \
+      && { [ "$REGISTER_ACCEPTED" = "1" ] || [ "$NEED_REGISTER" = "0" ]; }; then
+    if set_mmn; then
+      MMN_SET=1
+    else
+      log "mmn api-key not set; will retry next cycle"
+    fi
+  fi
+  return 0
+}
+
+SLEEP_PID=""
+sleep_interruptible() {
+  sleep "$1" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+}
+
+cleanup() {
+  trap - TERM INT
+  log "SIGTERM/SIGINT received; graceful shutdown"
+  if [ -n "$SLEEP_PID" ]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+  fi
+  if [ -n "${MYST_PID:-}" ] && kill -0 "$MYST_PID" 2>/dev/null; then
+    kill -TERM "$MYST_PID" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt 10 ]; do
+      if ! kill -0 "$MYST_PID" 2>/dev/null; then break; fi
+      sleep 1
+      _i=$((_i + 1))
+    done
+    if kill -0 "$MYST_PID" 2>/dev/null; then
+      log "myst did not exit in time; sending KILL"
+      kill -KILL "$MYST_PID" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "${MYST_PID:-}" ]; then
+    wait "$MYST_PID" 2>/dev/null || true
+  fi
+  # BoltDB (myst.db) is closed on graceful myst exit; give the FS a moment.
+  sleep 2
+  sync 2>/dev/null || true
+  push_state "final" || log "final push failed"
+  log "shutdown complete"
+  exit 0
+}
+trap cleanup TERM INT
+
+# ---------- start ----------
+launch_myst
+if wait_health; then
+  init_node || true
+fi
+
+PUSH_TIMER=0
+while true; do
+  sleep_interruptible 15
+
+  if ! kill -0 "$MYST_PID" 2>/dev/null; then
+    log "myst process exited; restarting"
+    wait "$MYST_PID" 2>/dev/null || true
+    NEED_UNLOCK=1
+    NEED_REGISTER=1
+    NEED_BENEFICIARY=1
+    REGISTER_ACCEPTED=0
+    BENEFICIARY_REQUESTED=0
+    MMN_SET=0
+    launch_myst
+    if wait_health; then
+      init_node || true
+    fi
+  fi
+
+  if [ "$NEED_UNLOCK" = "1" ] || [ "$NEED_REGISTER" = "1" ] || [ "$NEED_BENEFICIARY" = "1" ] \
+      || { [ -n "$MMN_API_KEY" ] && [ "$MMN_SET" = "0" ]; }; then
+    if api_health; then
+      init_node || true
+    fi
+  fi
+
+  PUSH_TIMER=$((PUSH_TIMER + 15))
+  if [ "$PUSH_TIMER" -ge "$BACKUP_INTERVAL" ]; then
+    push_state "periodic" || true
+    PUSH_TIMER=0
+  fi
+done

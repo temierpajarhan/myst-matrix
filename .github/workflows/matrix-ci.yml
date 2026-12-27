@@ -1,0 +1,347 @@
+name: matrix-ci
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: matrix-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_TAG: 1.43.8-matrix
+  BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
+  FALLBACK_STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
+
+jobs:
+  build:
+    name: Build and push multi-arch images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for arm64
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push myst-mutator (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./matrix
+          file: ./matrix/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/myst-mutator:${{ env.IMAGE_TAG }}
+            ghcr.io/${{ github.repository_owner }}/myst-mutator:latest
+          cache-from: type=gha,scope=myst-mutator
+          cache-to: type=gha,mode=max,scope=myst-mutator
+
+      - name: Build and push myst-sdk-client (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./matrix
+          file: ./matrix/Dockerfile.sdk
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/myst-sdk-client:${{ env.IMAGE_TAG }}
+            ghcr.io/${{ github.repository_owner }}/myst-sdk-client:latest
+          cache-from: type=gha,scope=myst-sdk-client
+          cache-to: type=gha,mode=max,scope=myst-sdk-client
+
+  unit:
+    name: Unit tests (stdlib)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile and run unit tests
+        run: |
+          python3 -m py_compile matrix/*.py matrix/rpc-proxy/*.py tests/*.py
+          python3 tests/test_akash_console.py -v
+
+  e2e:
+    name: E2E nodeA to WebDAV to nodeB
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare TUN device
+        run: |
+          sudo modprobe tun || true
+          sudo mkdir -p /dev/net
+          if [ ! -c /dev/net/tun ]; then
+            sudo mknod /dev/net/tun c 10 200
+          fi
+          sudo chmod 666 /dev/net/tun
+          ls -l /dev/net/tun
+
+      - name: Build rpc-proxy and generate TLS certs
+        run: |
+          mkdir -p "$RUNNER_TEMP/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/certs/key.pem" \
+            -out "$RUNNER_TEMP/certs/cert.pem" \
+            -days 1 -subj "/CN=rpc-proxy" \
+            -addext "subjectAltName=DNS:rpc-proxy,DNS:localhost,IP:127.0.0.1"
+          docker build -t rpc-proxy:ci ./matrix/rpc-proxy
+
+      - name: Start network, rpc-proxy (TLS) and WebDAV
+        run: |
+          docker network create e2e-net
+          docker run -d --name rpc-proxy --network e2e-net \
+            -p 127.0.0.1:8443:8443 \
+            -v "$RUNNER_TEMP/certs:/certs:ro" \
+            -e UPSTREAM_RPCS="https://polygon-bor-rpc.publicnode.com,https://polygon.drpc.org,https://1rpc.io/matic,https://polygon1.mysterium.network/" \
+            rpc-proxy:ci
+          docker run -d --name webdav --network e2e-net \
+            -e AUTH_TYPE=Basic -e USERNAME=myst -e PASSWORD=myst-webdav-pass \
+            bytemark/webdav:latest
+
+      - name: Check rpc-proxy TLS and eth_chainId
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf --cacert "$RUNNER_TEMP/certs/cert.pem" https://localhost:8443/health >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          RESP="$(curl -sf --cacert "$RUNNER_TEMP/certs/cert.pem" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
+            https://localhost:8443/)"
+          echo "rpc-proxy response: $RESP"
+          echo "$RESP" | grep -Eq '"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"'
+
+      - name: Start nodeA on tmpfs
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-ci-ephemeral-state-key-2026-change-me-0123456789' }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
+          CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
+          docker run -d --name nodeA --network e2e-net \
+            --mount type=tmpfs,destination=/var/lib/mysterium-node,tmpfs-size=256m \
+            --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+            --device /dev/net/tun \
+            -e STATE_KEY="$STATE_KEY" \
+            -e NODE_ID=node-01 \
+            -e STATE_URL=http://webdav/state-bundle.age \
+            -e STATE_PUSH_URL=http://webdav/state-bundle.age \
+            -e WEBDAV_USER=myst \
+            -e WEBDAV_PASS=myst-webdav-pass \
+            -e RPC_PROXY=https://rpc-proxy:8443 \
+            -e RPC_PROXY_CA_CERT="$CA_B64" \
+            -e BENEFICIARY="$BENEFICIARY" \
+            -e BACKUP_INTERVAL=30 \
+            "$IMAGE"
+
+      - name: Wait for nodeA identity and check port isolation
+        run: |
+          ID_A=""
+          for i in $(seq 1 90); do
+            ID_A="$(docker exec nodeA python3 - <<'PY' 2>/dev/null || true
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:4050/identities", timeout=5) as r:
+              body = json.loads(r.read() or b"{}")
+          ids = body.get("identities") if isinstance(body, dict) else body
+          print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
+          PY
+          )"
+            if [ -n "$ID_A" ]; then break; fi
+            if ! docker inspect -f '{{.State.Running}}' nodeA | grep -q true; then
+              echo "nodeA exited early"; docker logs nodeA; exit 1
+            fi
+            sleep 3
+          done
+          if [ -z "$ID_A" ]; then echo "no identity on nodeA"; docker logs nodeA; exit 1; fi
+          echo "ID_A=$ID_A"
+          echo "ID_A=$ID_A" >> "$GITHUB_ENV"
+          PORTS="$(docker port nodeA 4050 2>/dev/null || true)"
+          if [ -n "$PORTS" ]; then echo "nodeA exposes 4050: $PORTS"; exit 1; fi
+          if curl -sf --max-time 3 http://127.0.0.1:4050/healthcheck >/dev/null 2>&1; then
+            echo "4050 reachable on host"; exit 1
+          fi
+          echo "port 4050 is loopback-only inside nodeA"
+
+      - name: Check KDF unlock semantics on nodeA
+        run: |
+          docker exec nodeA python3 - "$ID_A" <<'PY'
+          import json, sys, urllib.request, urllib.error
+          ident = sys.argv[1]
+          req = urllib.request.Request(
+              "http://127.0.0.1:4050/identities/%s/unlock" % ident,
+              data=json.dumps({"passphrase": "wrong-passphrase-0123456789abcdef"}).encode(),
+              headers={"Content-Type": "application/json"}, method="PUT")
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print("unexpected unlock status:", r.status)
+                  sys.exit(1)
+          except urllib.error.HTTPError as exc:
+              print("wrong passphrase -> HTTP", exc.code)
+              if exc.code != 403:
+                  sys.exit(1)
+          PY
+
+      - name: Stop nodeA (SIGTERM gives final state push)
+        run: |
+          docker stop -t 20 nodeA
+          docker logs nodeA 2>&1 | tee "$RUNNER_TEMP/nodeA.log"
+          grep -q "state-bundle pushed (final)" "$RUNNER_TEMP/nodeA.log"
+          docker rm nodeA
+
+      - name: Verify encrypted bundle on WebDAV
+        run: |
+          docker run --rm --network e2e-net curlimages/curl:8.10.1 \
+            -fsS -u myst:myst-webdav-pass http://webdav/state-bundle.age \
+            -o "$RUNNER_TEMP/state-bundle.age"
+          head -c 30 "$RUNNER_TEMP/state-bundle.age" | grep -q "age-encryption.org"
+          if tar -tf "$RUNNER_TEMP/state-bundle.age" >/dev/null 2>&1; then
+            echo "bundle is not encrypted"; exit 1
+          fi
+          echo "bundle present and age-encrypted ($(wc -c < "$RUNNER_TEMP/state-bundle.age") bytes)"
+
+      - name: Start nodeB on clean tmpfs with same STATE_KEY and NODE_ID
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-ci-ephemeral-state-key-2026-change-me-0123456789' }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
+          CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
+          printf '%s' "$STATE_KEY" > "$RUNNER_TEMP/state_key.txt"
+          chmod 600 "$RUNNER_TEMP/state_key.txt"
+          docker run -d --name nodeB --network e2e-net \
+            --mount type=tmpfs,destination=/var/lib/mysterium-node,tmpfs-size=256m \
+            --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+            --device /dev/net/tun \
+            -e STATE_KEY="$STATE_KEY" \
+            -e NODE_ID=node-01 \
+            -e STATE_URL=http://webdav/state-bundle.age \
+            -e STATE_PUSH_URL=http://webdav/state-bundle.age \
+            -e WEBDAV_USER=myst \
+            -e WEBDAV_PASS=myst-webdav-pass \
+            -e RPC_PROXY=https://rpc-proxy:8443 \
+            -e RPC_PROXY_CA_CERT="$CA_B64" \
+            -e BENEFICIARY="$BENEFICIARY" \
+            "$IMAGE"
+
+      - name: Verify nodeB identity equals nodeA and KDF unlock works
+        run: |
+          ID_B=""
+          for i in $(seq 1 90); do
+            ID_B="$(docker exec nodeB python3 - <<'PY' 2>/dev/null || true
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:4050/identities", timeout=5) as r:
+              body = json.loads(r.read() or b"{}")
+          ids = body.get("identities") if isinstance(body, dict) else body
+          print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
+          PY
+          )"
+            if [ -n "$ID_B" ]; then break; fi
+            if ! docker inspect -f '{{.State.Running}}' nodeB | grep -q true; then
+              echo "nodeB exited early"; docker logs nodeB; exit 1
+            fi
+            sleep 3
+          done
+          if [ -z "$ID_B" ]; then echo "no identity on nodeB"; docker logs nodeB; exit 1; fi
+          echo "ID_B=$ID_B"
+          if [ "$ID_B" != "$ID_A" ]; then echo "identity mismatch: $ID_A != $ID_B"; exit 1; fi
+          docker exec -i -e STATE_KEY="$(cat "$RUNNER_TEMP/state_key.txt")" -e NODE_ID=node-01 \
+            nodeB python3 - "$ID_B" <<'PY'
+          import hashlib, hmac, json, os, sys, urllib.request, urllib.error
+          ident = sys.argv[1]
+          key = os.environ["STATE_KEY"]
+          nid = os.environ["NODE_ID"]
+          pw = hmac.new(key.encode(), ("keystore:" + nid).encode(), hashlib.sha256).hexdigest()[:32]
+          def unlock(passphrase):
+              req = urllib.request.Request(
+                  "http://127.0.0.1:4050/identities/%s/unlock" % ident,
+                  data=json.dumps({"passphrase": passphrase}).encode(),
+                  headers={"Content-Type": "application/json"}, method="PUT")
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status
+              except urllib.error.HTTPError as exc:
+                  return exc.code
+          ok = unlock(pw)
+          bad = unlock("wrong-passphrase-0123456789abcdef")
+          print("unlock correct:", ok, "unlock wrong:", bad)
+          if ok not in (200, 204) or bad != 403:
+              sys.exit(1)
+          PY
+          docker exec nodeB python3 - "$ID_B" <<'PY'
+          import sys, urllib.request, urllib.error
+          ident = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  "http://127.0.0.1:4050/identities/%s/beneficiary-status" % ident, timeout=10
+              ) as r:
+                  print("beneficiary-status endpoint:", r.status, r.read().decode()[:200])
+          except urllib.error.HTTPError as exc:
+              print("beneficiary-status endpoint:", exc.code)
+          PY
+
+      - name: Smoke test myst-sdk-client image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-sdk-client:${IMAGE_TAG}"
+          docker pull "$IMAGE"
+          docker run --rm --entrypoint /bin/sh "$IMAGE" -c \
+            'test -x /client && test -x /entrypoint.sh && test -f /opt/matrix/probe.py && echo sdk-image-ok'
+          if docker run --rm "$IMAGE" >/dev/null 2>&1; then
+            echo "sdk entrypoint must require MYST_SDK_TOKEN"; exit 1
+          fi
+          docker run -d --name sdk-smoke -e MYST_SDK_TOKEN=ci-smoke-token "$IMAGE"
+          sleep 6
+          docker logs sdk-smoke > "$RUNNER_TEMP/sdk.log" 2>&1 || true
+          cat "$RUNNER_TEMP/sdk.log"
+          if grep -qE "not found|MYST_SDK_TOKEN \(user.token\) is required" "$RUNNER_TEMP/sdk.log"; then
+            echo "sdk client failed to start"; exit 1
+          fi
+          docker stop -t 10 sdk-smoke
+
+      - name: Collect logs and clean up
+        if: always()
+        run: |
+          for c in nodeA nodeB rpc-proxy webdav; do
+            if docker inspect "$c" >/dev/null 2>&1; then
+              docker logs "$c" > "$RUNNER_TEMP/$c.log" 2>&1 || true
+            fi
+          done
+          docker rm -f nodeA nodeB rpc-proxy webdav sdk-smoke >/dev/null 2>&1 || true
+          docker network rm e2e-net >/dev/null 2>&1 || true
+
+      - name: Upload E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-e2e-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore

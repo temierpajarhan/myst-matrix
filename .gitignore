@@ -1,0 +1,57 @@
+# --- Secrets (never commit) ---
+.env
+.env.*
+!.env.example
+*.age
+*.keystore
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+.terraform/
+.gemini_key
+matrix/.env
+matrix/oci/
+
+# --- Keys and certificates ---
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# --- Wallet secrets ---
+wallet/seed.txt
+wallet/*password*
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# --- Runtimes / builds / binaries ---
+node_modules/
+.venv/
+venv/
+dist/
+build/
+*.bin
+matrix/myst
+myst
+client
+
+# --- Logs / temp / editor ---
+*.log
+*.tmp
+.DS_Store
+.idea/
+.vscode/
+
+# --- Local transient orchestrator files ---
+matrix/lease-*.json
+matrix/standby-*.json
+matrix/deploy-*.yaml
+
+# --- Local agent state ---
+.freebuff/
+.cloud-attachments/
