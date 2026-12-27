@@ -288,16 +288,16 @@ pub fn blind_grant(
     let mut cfrags = Vec::with_capacity(threshold);
     // generate_kfrags already returns verified fragments.
     for verified_kfrag in kfrags.into_iter().take(threshold) {
-        cfrags.push(reencrypt(&capsule, verified_kfrag));
+        cfrags.push(reencrypt(&capsule, verified_kfrag.clone()));
     }
 
     let opened = decrypt_reencrypted(&bob_sk, &alice_pk, &capsule, cfrags, &ciphertext)
         .map_err(denied)?;
-    if opened != plaintext {
+    if opened.as_ref() != plaintext {
         return Err(Denied("umbral roundtrip mismatch".into()));
     }
     Ok(BlindGrant {
-        plaintext: opened,
+        plaintext: opened.to_vec(),
         shares,
         threshold,
         proxy_blind,

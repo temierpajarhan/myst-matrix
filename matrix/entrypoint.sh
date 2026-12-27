@@ -456,8 +456,9 @@ launch_myst() {
   MYST_BIN="${MYST_BIN:-/usr/bin/myst}"
   [ -x "$MYST_BIN" ] || MYST_BIN="$(command -v myst)"
   cd "$TMPFS_DIR"
+  # myst 1.43.8 has no --agreed-terms-and-conditions flag any more; passing it
+  # makes the daemon print usage and exit, so the flag must stay out.
   set -- \
-    --agreed-terms-and-conditions \
     --tequilapi.address=127.0.0.1 \
     --tequilapi.port=4050 \
     --config-dir="$TMPFS_DIR" \
