@@ -253,9 +253,10 @@ jobs:
 
       - name: Verify encrypted bundle on WebDAV
         run: |
-          docker run --rm --network e2e-net curlimages/curl:8.10.1 \
+          # The output path lives on the host, so mount RUNNER_TEMP into the container.
+          docker run --rm --network e2e-net -v "$RUNNER_TEMP:/out" curlimages/curl:8.10.1 \
             -fsS -u myst:myst-webdav-pass http://webdav/state-bundle.age \
-            -o "$RUNNER_TEMP/state-bundle.age"
+            -o /out/state-bundle.age
           head -c 30 "$RUNNER_TEMP/state-bundle.age" | grep -q "age-encryption.org"
           if tar -tf "$RUNNER_TEMP/state-bundle.age" >/dev/null 2>&1; then
             echo "bundle is not encrypted"; exit 1
