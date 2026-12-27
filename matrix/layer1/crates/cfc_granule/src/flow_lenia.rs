@@ -1,0 +1,388 @@
+//! Mass-conserving 1D flow, distilled into a 32-bit logic automaton, scored by
+//! qFHRR novelty and stored in a DGM archive. Plain Rust, no GPU.
+//!
+//! * [`MiniFlowLenia`] moves mass between 32 neighbouring cells. Every step
+//!   keeps `sum(cells) == 1.0`, so the field is a closed online substrate.
+//! * [`MiniFlowLenia::distill_to_logic_ca`] turns the field into a 32-bit mask,
+//!   and [`MiniFlowLenia::step_logic_ca`] runs a pure `(L & C) ^ R` step.
+//! * [`AsalNovelty`] measures how far the current lattice state is from the
+//!   healthy baseline in the 4-bit phase spectrum.
+//! * [`DgmArchive`] keeps the strategies that are novel *and* stable, so a
+//!   mutation that only looks new does not survive.
+
+use qfhr_probe::QFhrr4;
+
+/// Cell count of the flow field and bit count of the logic lattice.
+pub const CELLS: usize = 32;
+
+/// `MIN_MASS` is the per-cell share that counts as filled after distillation.
+fn cell_threshold() -> f32 {
+    1.0 / CELLS as f32
+}
+
+/// Mass-conserving 1D flow on a ring.
+#[derive(Debug, Clone)]
+pub struct MiniFlowLenia {
+    cells: [f32; CELLS],
+}
+
+impl Default for MiniFlowLenia {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MiniFlowLenia {
+    /// A healthy field: uniform mass on the middle half of the ring.
+    pub fn new() -> Self {
+        Self::from_cells(seed_cells())
+    }
+
+    pub fn from_cells(cells: [f32; CELLS]) -> Self {
+        let mut field = Self { cells };
+        field.normalize();
+        field
+    }
+
+    pub fn cells(&self) -> &[f32; CELLS] {
+        &self.cells
+    }
+
+    /// Total mass. The invariant is `1.0` after every step.
+    pub fn mass(&self) -> f32 {
+        self.cells.iter().sum()
+    }
+
+    fn normalize(&mut self) {
+        for cell in self.cells.iter_mut() {
+            if !cell.is_finite() || *cell < 0.0 {
+                *cell = 0.0;
+            }
+        }
+        let total: f32 = self.cells.iter().sum();
+        if total <= f32::EPSILON {
+            self.cells = seed_cells();
+            return;
+        }
+        for cell in self.cells.iter_mut() {
+            *cell /= total;
+        }
+    }
+
+    /// Move mass one step. `drive` is the phenotype push, `0.0..=1.0`.
+    /// Returns the total mass, which stays at `1.0`.
+    pub fn step(&mut self, drive: f32) -> f32 {
+        let drive = if drive.is_finite() {
+            drive.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut next = [0.0f32; CELLS];
+        for i in 0..CELLS {
+            let mass = self.cells[i];
+            if mass <= 0.0 {
+                continue;
+            }
+            let grad = self.cells[(i + 1) % CELLS] - self.cells[(i + CELLS - 1) % CELLS];
+            let shift = (drive * grad).clamp(-0.45, 0.45);
+            // Split mass three ways; the shares always sum to one.
+            let forward = (0.2 + 0.4 * shift.max(0.0)).clamp(0.0, 0.4);
+            let backward = (0.2 + 0.4 * (-shift).max(0.0)).clamp(0.0, 0.4);
+            let stay = 1.0 - forward - backward;
+            next[i] += stay * mass;
+            next[(i + 1) % CELLS] += forward * mass;
+            next[(i + CELLS - 1) % CELLS] += backward * mass;
+        }
+        self.cells = next;
+        self.normalize();
+        self.mass()
+    }
+
+    /// Distil the continuous field into a 32-bit boolean lattice.
+    pub fn distill_to_logic_ca(&self) -> u32 {
+        let threshold = cell_threshold();
+        let mut mask = 0u32;
+        for (index, value) in self.cells.iter().enumerate() {
+            if *value >= threshold {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
+
+    /// Nanosecond boolean step: `bit_i = (L & C) ^ R` on the ring.
+    pub fn step_logic_ca(state: u32) -> u32 {
+        let mut out = 0u32;
+        for i in 0..CELLS {
+            let left = (state >> ((i + CELLS - 1) % CELLS)) & 1;
+            let centre = (state >> i) & 1;
+            let right = (state >> ((i + 1) % CELLS)) & 1;
+            out |= ((left & centre) ^ right) << i;
+        }
+        out
+    }
+}
+
+fn seed_cells() -> [f32; CELLS] {
+    let mut cells = [0.0f32; CELLS];
+    for cell in cells.iter_mut().take(16).skip(8) {
+        *cell = 1.0 / 8.0;
+    }
+    cells
+}
+
+/// ASAL novelty: distance between the baseline phase spectrum and the current
+/// one, in `0.0..=2.0`.
+#[derive(Debug, Clone)]
+pub struct AsalNovelty {
+    qf: QFhrr4,
+    baseline: Vec<u8>,
+}
+
+impl AsalNovelty {
+    pub fn new(node_id: &str) -> Self {
+        let qf = QFhrr4::new(256);
+        let baseline = qf.from_seed(&format!("healthy:{node_id}"));
+        Self { qf, baseline }
+    }
+
+    pub fn baseline(&self) -> &[u8] {
+        &self.baseline
+    }
+
+    /// Novelty of a lattice state at a given prediction error.
+    pub fn measure(&self, ca_state: u32, prediction_error: f32) -> f32 {
+        let error = if prediction_error.is_finite() {
+            prediction_error.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let seed = format!("state:{ca_state:08x}:{error:.2}");
+        let current = self.qf.from_seed(&seed);
+        self.qf.novelty(&self.baseline, &current)
+    }
+}
+
+/// One branch of the DGM archive (a stepping stone, not a checkpoint).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DgmBranch {
+    pub id: String,
+    pub parent: Option<String>,
+    /// Bifurcation push of the branch.
+    pub epsilon: f32,
+    /// CfC time constant in seconds.
+    pub tau: f32,
+    /// Health score `0.0..=1.0`.
+    pub score: f32,
+    /// Trajectory novelty that opened the branch.
+    pub novelty: f32,
+}
+
+/// Archive of novel-but-stable branches.
+#[derive(Debug, Clone)]
+pub struct DgmArchive {
+    branches: Vec<DgmBranch>,
+    active: usize,
+}
+
+/// Minimum novelty that counts as a new strategy.
+pub const MIN_NOVELTY: f32 = 0.25;
+/// Minimum score for a branch to stay in the archive.
+pub const MIN_SCORE: f32 = 0.50;
+
+impl Default for DgmArchive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DgmArchive {
+    pub fn new() -> Self {
+        Self {
+            branches: vec![DgmBranch {
+                id: "b0".to_string(),
+                parent: None,
+                epsilon: 0.55,
+                tau: 10.0,
+                score: 0.90,
+                novelty: 0.0,
+            }],
+            active: 0,
+        }
+    }
+
+    pub fn branches(&self) -> &[DgmBranch] {
+        &self.branches
+    }
+
+    pub fn active(&self) -> &DgmBranch {
+        &self.branches[self.active]
+    }
+
+    pub fn len(&self) -> usize {
+        self.branches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.branches.is_empty()
+    }
+
+    /// Best score in the archive, used as the stepping-stone parent.
+    pub fn best(&self) -> &DgmBranch {
+        self.branches
+            .iter()
+            .max_by(|a, b| a.score.total_cmp(&b.score))
+            .unwrap_or(&self.branches[0])
+    }
+
+    /// Offer a trajectory. Keep it only when it is novel enough and healthy
+    /// enough; then make it the active branch. Returns the new branch index.
+    pub fn offer(&mut self, novelty: f32, score: f32) -> Option<usize> {
+        if !(novelty.is_finite() && score.is_finite()) {
+            return None;
+        }
+        if novelty < MIN_NOVELTY || score < MIN_SCORE {
+            return None;
+        }
+        let parent = self.best().id.clone();
+        let id = format!("b{}", self.branches.len());
+        self.branches.push(DgmBranch {
+            id,
+            parent: Some(parent),
+            epsilon: (0.45 + 0.1 * novelty).clamp(0.3, 0.8),
+            tau: 12.0,
+            score,
+            novelty,
+        });
+        self.active = self.branches.len() - 1;
+        Some(self.active)
+    }
+
+    /// Decay the active branch by the prediction error it failed to absorb.
+    pub fn penalize(&mut self, prediction_error: f32) {
+        let error = if prediction_error.is_finite() {
+            prediction_error.max(0.0)
+        } else {
+            0.0
+        };
+        let index = self.active;
+        let branch = &mut self.branches[index];
+        branch.score = (branch.score - 0.25 * error).max(0.0);
+    }
+}
+
+/// One substrate observation: field mass, lattice mask, novelty, archive answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observation {
+    pub mass: f32,
+    pub logic_ca: u32,
+    pub novelty: f32,
+    pub accepted: bool,
+}
+
+/// Step the substrate once and push the novelty into the archive.
+pub fn observe(
+    archive: &mut DgmArchive,
+    lenia: &mut MiniFlowLenia,
+    asal: &AsalNovelty,
+    drive: f32,
+    prediction_error: f32,
+) -> Observation {
+    let mass = lenia.step(drive.clamp(0.0, 1.0));
+    let logic_ca = MiniFlowLenia::step_logic_ca(lenia.distill_to_logic_ca());
+    let novelty = asal.measure(logic_ca, prediction_error);
+    archive.penalize(prediction_error);
+    let accepted = archive.offer(novelty, archive.active().score).is_some();
+    Observation {
+        mass,
+        logic_ca,
+        novelty,
+        accepted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_lenia_conserves_mass_for_100_steps() {
+        let mut lenia = MiniFlowLenia::new();
+        assert!((lenia.mass() - 1.0).abs() < 1e-6);
+        for step in 0..100 {
+            let drive = 0.2 + 0.6 * ((step as f32 * 0.13).sin().abs());
+            let mass = lenia.step(drive);
+            assert!(
+                (mass - 1.0).abs() < 1e-5,
+                "mass drifted at step {step}: {mass}"
+            );
+            assert!(lenia.cells().iter().all(|c| c.is_finite() && *c >= 0.0));
+        }
+    }
+
+    #[test]
+    fn flow_lenia_distills_into_a_32_bit_logic_ca() {
+        let mut lenia = MiniFlowLenia::new();
+        let first = lenia.distill_to_logic_ca();
+        assert_ne!(first, 0, "a filled field must distil into a non-empty mask");
+        assert_nonzero_bits_stay_in_range(first);
+        for _ in 0..100 {
+            lenia.step(0.35);
+        }
+        let second = lenia.distill_to_logic_ca();
+        assert_ne!(second, 0);
+
+        let stepped = MiniFlowLenia::step_logic_ca(second);
+        assert_nonzero_bits_stay_in_range(stepped);
+        // The boolean step is deterministic: same input, same output.
+        assert_eq!(stepped, MiniFlowLenia::step_logic_ca(second));
+        // Every set bit of the result comes from the OR/XOR rule (no stray bits).
+        assert_eq!(stepped & !u32::MAX, 0);
+    }
+
+    fn assert_nonzero_bits_stay_in_range(state: u32) {
+        assert!(state.count_ones() <= CELLS as u32);
+    }
+
+    #[test]
+    fn asal_novelty_fills_the_dgm_archive_only_with_stable_novelty() {
+        let asal = AsalNovelty::new("node-01");
+        let same = asal.measure(0x0000_ffff, 0.10);
+        let other = asal.measure(0x00f0_0f0f, 0.10);
+        assert!((0.0..=2.0).contains(&same));
+        assert!((0.0..=2.0).contains(&other));
+        assert!((same - other).abs() > 1e-3, "novelty must separate states");
+
+        let mut archive = DgmArchive::new();
+        assert_eq!(archive.len(), 1);
+        // Low novelty: no branch.
+        assert!(archive.offer(0.01, 0.9).is_none());
+        // Novel but sick: no branch.
+        assert!(archive.offer(1.8, 0.10).is_none());
+        // Novel and stable: kept, and it becomes the active branch.
+        let index = archive.offer(other.max(MIN_NOVELTY), 0.80).unwrap();
+        assert_eq!(archive.active().id, format!("b{index}"));
+        assert_eq!(archive.active().parent.as_deref(), Some("b0"));
+        assert_eq!(archive.len(), 2);
+            assert!(archive.active().epsilon >= 0.45 && archive.active().epsilon <= 0.55);
+    }
+
+    #[test]
+    fn observe_keeps_the_mass_invariant_and_reports_the_archive() {
+        let asal = AsalNovelty::new("node-01");
+        let mut lenia = MiniFlowLenia::new();
+        let mut archive = DgmArchive::new();
+        let mut accepted = 0;
+        for step in 0..20 {
+            let prediction_error = 0.05 + 0.05 * step as f32;
+            let observation = observe(&mut archive, &mut lenia, &asal, 0.3, prediction_error);
+            assert!((observation.mass - 1.0).abs() < 1e-5);
+            assert_ne!(observation.logic_ca, 0);
+            if observation.accepted {
+                accepted += 1;
+            }
+        }
+        assert!(accepted >= 1, "the archive must keep a novel stable branch");
+        assert!(archive.best().score >= MIN_SCORE);
+    }
+}

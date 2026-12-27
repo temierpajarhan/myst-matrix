@@ -59,6 +59,13 @@ jobs:
       - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
         run: cargo test --workspace --all-targets -- --nocapture
 
+      - name: cargo test (flow-lenia mass + logic CA + ASAL/DGM, chiral commutator, epoch Pi)
+        run: |
+          cargo test -p cfc_granule flow_lenia -- --nocapture
+          cargo test -p cfc_granule asal -- --nocapture
+          cargo test -p cfc_granule observe -- --nocapture
+          cargo test -p qfhr_probe -- --nocapture
+
       - name: Build release granule (.wasm)
         run: |
           cargo build -p cfc_granule --target wasm32-wasip1 --release --no-default-features

@@ -124,6 +124,12 @@ pub extern "C" fn layer1_granule_decide() -> i32 {
     }
 }
 
+pub mod flow_lenia;
+pub use flow_lenia::{
+    observe, AsalNovelty, DgmArchive, DgmBranch, MiniFlowLenia, Observation, CELLS, MIN_NOVELTY,
+    MIN_SCORE,
+};
+
 #[cfg(feature = "host")]
 pub mod runner;
 

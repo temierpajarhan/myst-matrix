@@ -4,6 +4,7 @@ members = [
     "crates/epoch_crypto",
     "crates/stream_transport",
     "crates/cfc_granule",
+    "crates/qfhr_probe",
     "crates/bridge_cli",
 ]
 
