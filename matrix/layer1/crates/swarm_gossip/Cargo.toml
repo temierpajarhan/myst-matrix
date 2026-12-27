@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 blake3.workspace = true
 iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 # 0.103 depends on iroh ^1.4, so it shares one iroh version with the workspace.
-iroh-gossip = "0.103"
+iroh-gossip.workspace = true
 tokio.workspace = true
 tokio-stream = "0.1"
 
