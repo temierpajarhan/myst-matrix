@@ -20,7 +20,8 @@ env:
   BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
   FALLBACK_STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
   # TequilAPI is authenticated inside the node; the E2E probes must log in.
-  TEQUILAPI_PASS: "ci-tequilapi-pass"
+  # Must be >= 24 chars, otherwise the entrypoint derives its own password.
+  TEQUILAPI_PASS: "ci-tequilapi-pass-0123456789"
 
 jobs:
   build:
