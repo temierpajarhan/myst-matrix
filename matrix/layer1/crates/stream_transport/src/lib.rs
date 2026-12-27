@@ -189,8 +189,8 @@ mod tests {
 
     #[tokio::test]
     async fn iroh_loopback_delivers_bytes() {
-        // iroh 1.7 uses rustls and needs one process-wide crypto provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // iroh 1.7 uses rustls with aws-lc-rs and needs one process-wide provider.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = tokio::time::timeout(std::time::Duration::from_secs(30), bind_server())
             .await
             .expect("bind timeout")

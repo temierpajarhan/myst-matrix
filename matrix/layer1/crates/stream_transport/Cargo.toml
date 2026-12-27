@@ -11,4 +11,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 # iroh 1.7 needs a process-wide rustls provider in tests.
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }

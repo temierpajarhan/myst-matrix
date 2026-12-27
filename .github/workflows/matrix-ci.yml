@@ -299,7 +299,7 @@ jobs:
           ok = unlock(pw)
           bad = unlock("wrong-passphrase-0123456789abcdef")
           print("unlock correct:", ok, "unlock wrong:", bad)
-          if ok not in (200, 204) or bad != 403:
+          if ok not in (200, 202, 204) or bad != 403:
               sys.exit(1)
           PY
           docker exec nodeB python3 - "$ID_B" <<'PY'

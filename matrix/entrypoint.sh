@@ -251,8 +251,9 @@ if not ident:
     ident = body["id"]
     print(f"created identity {ident}", file=sys.stderr)
 
+# 202 = accepted (unlock queued / already in progress); 403 = wrong passphrase.
 status, body = call("PUT", f"/identities/{ident}/unlock", {"passphrase": pw})
-if status not in (200, 204):
+if status not in (200, 202, 204):
     print(f"unlock failed for {ident}: status={status} body={body}", file=sys.stderr)
     sys.exit(1)
 print(f"identity {ident} unlocked", file=sys.stderr)
