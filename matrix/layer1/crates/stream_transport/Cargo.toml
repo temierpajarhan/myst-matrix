@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-iroh.workspace = true
+# iroh 1.7 has no TLS provider in its default features; pick aws-lc-rs.
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 rlnc-simdx.workspace = true
 tokio.workspace = true
 
