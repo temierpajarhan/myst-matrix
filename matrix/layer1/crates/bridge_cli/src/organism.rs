@@ -200,6 +200,8 @@ pub struct Organism {
     pub policy: SilencePolicy,
     /// Digest the node committed to at the end of the last tick.
     pub committed: [u8; 32],
+    /// Feed vector the node expects on this tick (the last one it saw).
+    pub predicted: Vec<u8>,
 }
 
 impl Organism {
@@ -208,6 +210,7 @@ impl Organism {
         let encoder = FeedEncoder::new();
         let phases = encoder.encode(&FeedMetrics::healthy()).phases;
         let committed = state_pcd_digest(1, lenia.distill_to_logic_ca(), &phases);
+        let predicted = phases.clone();
         Self {
             node_id: node_id.to_string(),
             gen: 1,
@@ -219,6 +222,7 @@ impl Organism {
             encoder,
             policy: SilencePolicy::new(),
             committed,
+            predicted,
         }
     }
 
@@ -243,9 +247,10 @@ impl Organism {
         let k = qf.from_seed(&format!("epoch:{}:{}", self.gen, self.node_id));
         let w = qf.from_seed(&format!("weights:cfc:dgm:{:?}", self.archive.best().id));
         let observed = feed.phases.clone();
-        let predicted = qf.from_seed(&format!("feed:expected:{}", self.gen));
         let message = commutator.message_128(&k, &w, &observed);
-        let feed_mismatch = commutator.feed_mismatch(&predicted, &observed, 0.6);
+        // A healthy node sees the feed it predicts. A drift shows as an almost
+        // orthogonal phase vector.
+        let feed_mismatch = commutator.feed_mismatch(&self.predicted, &observed, 0.9);
 
         // 2. CfC decision from the same integer metrics.
         let v = metrics.project();
@@ -309,6 +314,7 @@ impl Organism {
         });
 
         if !gate.opened() {
+            self.predicted = observed;
             let mode = if anomaly { "INHIBITED" } else { "SILENCE" };
             out["mode"] = json!(mode);
             return Ok(out);
@@ -349,6 +355,7 @@ impl Organism {
         let retired = self.gen;
         self.gen += 1;
         self.committed = state_pcd_digest(self.gen, observation.logic_ca, &feed.phases);
+        self.predicted = observed;
         let rotated = ChiralCommutator::from_epoch(&self.committed);
         let old_chiral = qf.from_seed(&format!("epoch:{}:{}", retired, self.node_id));
         let new_chiral = rotated
@@ -357,6 +364,8 @@ impl Organism {
         let rotation_gap = rotated.qfhrr().similarity(&old_chiral, &new_chiral);
 
         out["mode"] = json!("HANDOFF");
+        out["gen"] = json!(self.gen);
+        out["committed"] = json!(hex(&self.committed));
         out["retired_gen"] = json!(retired);
         out["new_gen"] = json!(self.gen);
         out["dgm"] = json!({
