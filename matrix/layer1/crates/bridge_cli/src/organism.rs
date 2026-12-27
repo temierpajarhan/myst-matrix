@@ -269,7 +269,7 @@ impl Organism {
         );
 
         // 4. Triple valve.
-        let anomaly = feed_mismatch || decision == Decision::Handoff || v[0] == 0;
+        let anomaly = feed_mismatch || decision == Decision::Handoff || metrics.quality() == 0;
         let casimir = claim.gen == self.gen
             && claim.digest == self.committed
             && !self.registry.is_revoked(claim.gen);

@@ -278,6 +278,7 @@ mod tests {
     #[tokio::test]
     async fn gossip_loopback_carries_one_envelope() {
         use iroh::endpoint::presets;
+        use iroh::Endpoint;
         use tokio_stream::StreamExt as _;
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
