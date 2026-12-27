@@ -1,0 +1,19 @@
+[package]
+name = "swarm_gossip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+blake3.workspace = true
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
+# 0.103 depends on iroh ^1.4, so it shares one iroh version with the workspace.
+iroh-gossip = "0.103"
+tokio.workspace = true
+tokio-stream = "0.1"
+
+[dev-dependencies]
+rustls = { version = "0.23", features = ["aws_lc_rs"] }

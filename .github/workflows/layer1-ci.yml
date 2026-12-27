@@ -59,6 +59,12 @@ jobs:
       - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
         run: cargo test --workspace --all-targets -- --nocapture
 
+      - name: cargo test (full organism E2E, swarm gossip, cwasm migration)
+        run: |
+          cargo test -p bridge_cli full_organism_e2e -- --nocapture
+          cargo test -p swarm_gossip -- --nocapture
+          cargo test -p cfc_granule migration -- --nocapture
+
       - name: cargo test (flow-lenia mass + logic CA + ASAL/DGM, chiral commutator, epoch Pi)
         run: |
           cargo test -p cfc_granule flow_lenia -- --nocapture

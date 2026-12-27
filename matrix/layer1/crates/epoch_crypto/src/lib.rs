@@ -79,6 +79,24 @@ impl EpochId {
     }
 }
 
+/// Deterministic `pcd_digest` over integer projections only.
+///
+/// Inputs are the generation (`u64`), the distilled logic-CA mask (`u32`) and
+/// the 4-bit phases (`u8`, masked to `0..16`). Raw floats never enter the hash,
+/// so two nodes agree bit for bit even when a field step differs in the last
+/// float bit.
+pub fn state_pcd_digest(gen: u64, logic_ca: u32, phases: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"layer1/pcd/v1|state");
+    hasher.update(&gen.to_be_bytes());
+    hasher.update(&logic_ca.to_be_bytes());
+    hasher.update(&(phases.len() as u32).to_be_bytes());
+    for phase in phases {
+        hasher.update(&[phase & 0x0F]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Proof of Silence: a node must show the same slot digest it committed.
 pub fn proof_of_silence(committed: &EpochId, presented: &EpochId) -> bool {
     committed.node_id == presented.node_id
@@ -323,6 +341,18 @@ mod tests {
         assert_ne!(g7.hex_digest(), g8.hex_digest());
         assert!(proof_of_silence(&g7, &g7.clone()));
         assert!(!proof_of_silence(&g7, &g8));
+    }
+
+    #[test]
+    fn pcd_digest_is_integer_only_and_gen_sensitive() {
+        let phases: Vec<u8> = (0..256u32).map(|i| (i % 16) as u8).collect();
+        let base = state_pcd_digest(7, 0x0000_ffff, &phases);
+        assert_eq!(base, state_pcd_digest(7, 0x0000_ffff, &phases));
+        // High nibbles are masked out: only 4-bit phases matter.
+        let noisy: Vec<u8> = phases.iter().map(|p| p | 0xF0).collect();
+        assert_eq!(base, state_pcd_digest(7, 0x0000_ffff, &noisy));
+        assert_ne!(base, state_pcd_digest(8, 0x0000_ffff, &phases));
+        assert_ne!(base, state_pcd_digest(7, 0x0000_fffe, &phases));
     }
 
     #[test]

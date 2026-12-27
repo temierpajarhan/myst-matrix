@@ -7,6 +7,7 @@ use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 use crate::{Decision, DECISION_OFFSET, INPUT_FLOATS, INPUT_OFFSET, STATE_OFFSET};
 
 pub const GRANULE_EXPORT: &str = "layer1_granule_decide";
+pub const GRANULE_TICK_EXPORT: &str = "layer1_granule_tick";
 
 /// Compiler plane engine: fast codegen, no GPU, no threads required.
 pub fn engine() -> Result<Engine> {
@@ -32,6 +33,7 @@ pub fn load_cwasm(engine: &Engine, cwasm: &[u8]) -> Result<Module> {
 pub struct GranuleSession {
     store: Store<()>,
     memory: Memory,
+    instance: Instance,
     decide: TypedFunc<(), i32>,
 }
 
@@ -48,6 +50,7 @@ impl GranuleSession {
         Ok(Self {
             store,
             memory,
+            instance,
             decide,
         })
     }
@@ -80,6 +83,22 @@ impl GranuleSession {
         // Prefer the guest's memory value; fall back to its return value.
         let stored = i32::from_le_bytes(out);
         Ok(Decision::from_i32(if stored == raw { stored } else { raw }))
+    }
+
+    /// Run the full-loop export `layer1_granule_tick` (CfC + flow-Lenia +
+    /// logic-CA + qFHRR). Returns the decision the guest wrote to memory.
+    pub fn tick(&mut self, dt_s: f32) -> Result<i32> {
+        let tick = self
+            .instance
+            .get_typed_func::<(), i32>(&mut self.store, GRANULE_TICK_EXPORT)
+            .with_context(|| format!("granule must export {GRANULE_TICK_EXPORT}"))?;
+        let mut dt = [0u8; 4];
+        dt.copy_from_slice(&dt_s.to_le_bytes());
+        self.memory
+            .write(&mut self.store, STATE_OFFSET + 4, &dt)
+            .context("write dt")?;
+        let raw = tick.call(&mut self.store, ())?;
+        Ok(raw)
     }
 
     /// Snapshot linear memory (the whole granule state).
@@ -129,6 +148,52 @@ mod tests {
             session.decide([120.0, 1.0, 1.0, 0.9, 1.0], 1.0).unwrap(),
             Decision::Throttle
         );
+    }
+
+    /// Full-loop stub: obeys the tick ABI offsets (membrane 64, CA 72,
+    /// decision 80, counter 96).
+    const TICK_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "layer1_granule_tick") (result i32)
+    (f32.store (i32.const 64) (f32.add (f32.load (i32.const 64)) (f32.const 1)))
+    (i32.store (i32.const 96) (i32.add (i32.load (i32.const 96)) (i32.const 1)))
+    (i32.store (i32.const 72) (i32.load (i32.const 96)))
+    (i32.store (i32.const 80) (i32.const 2))
+    (i32.const 2)))
+"#;
+
+    #[test]
+    fn cwasm_migration_after_five_ticks_continues_identically() {
+        let engine = engine().unwrap();
+        let cwasm = compile_to_cwasm(&engine, TICK_WAT.as_bytes()).unwrap();
+        let module = load_cwasm(&engine, &cwasm).unwrap();
+
+        // Reference: six ticks in one instance.
+        let mut reference = GranuleSession::instantiate(&engine, &module).unwrap();
+        for _ in 0..6 {
+            reference.tick(1.0).unwrap();
+        }
+        let expected = reference.save_state().unwrap();
+
+        // Migrating instance: five ticks, snapshot, new instance, restore, tick.
+        let mut source = GranuleSession::instantiate(&engine, &module).unwrap();
+        for _ in 0..5 {
+            source.tick(1.0).unwrap();
+        }
+        let snapshot = source.save_state().unwrap();
+        drop(source);
+
+        let mut restored = GranuleSession::instantiate(&engine, &module).unwrap();
+        restored.restore_state(&snapshot).unwrap();
+        assert_eq!(restored.tick(1.0).unwrap(), 2);
+        let after = restored.save_state().unwrap();
+
+        assert_eq!(after, expected, "restored memory must continue the same state");
+        let membrane = f32::from_le_bytes(after[64..68].try_into().unwrap());
+        let counter = i32::from_le_bytes(after[96..100].try_into().unwrap());
+        assert!((membrane - 6.0).abs() < 1e-6);
+        assert_eq!(counter, 6);
     }
 
     #[test]

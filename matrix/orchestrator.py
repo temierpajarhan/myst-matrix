@@ -1819,6 +1819,21 @@ class Orchestrator:
         cfc = layer1_call("cfc", rtt=300, loss=0, rpc_ok=1, nat=1, quality=quality)
         if cfc and cfc.get("ok"):
             out["cfc"] = cfc.get("decision")
+        # Closed-loop organism tick: Layer 0 metrics -> chiral gate -> handoff.
+        metrics = {
+            "myst_quality": 1 if out.get("myst") == "ok" else 0,
+            "myst_nat": 1,
+            "ocean_alive": 1 if out.get("urnetwork") == "ok" else 0,
+            "rpc_rtt_ms": 0,
+            "loss_pct": 0,
+            "ttl_left_s": self.locks.ttl_remaining(slot.node_id),
+        }
+        organism = layer1_call("swarm-tick", input=json.dumps(metrics), node_id=slot.node_id)
+        if organism and organism.get("ok"):
+            out["swarm"] = organism.get("mode")
+            out["swarm_gen"] = organism.get("gen")
+            if organism.get("emit"):
+                out["swarm_emit"] = True
         return out
 
     def poll_slot(self, slot: Slot):

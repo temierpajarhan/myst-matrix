@@ -1,0 +1,607 @@
+//! Closed loop: Layer 0 metrics -> chiral memory -> disinhibition gate ->
+//! RLNC/Umbral handoff -> epoch rotation -> DGM archive.
+//!
+//! One tick is one pass through the whole organism:
+//! 1. [`FeedEncoder`] turns JSON metrics into a 4-bit feed vector `F`.
+//! 2. `K * Pi(W) * Pi^2(F)` stores the three axes; a large distance between the
+//!    expected and the observed feed means the substrate drifted.
+//! 3. [`DisinhibitionGate`] opens only when all three checks pass: qFHRR
+//!    anomaly, Casimir Gap (digest + revocation) and Biscuit verification.
+//! 4. On an open valve the state bundle goes out through `umbral-pre` and
+//!    `rlnc-simdx` with 30 % packet loss, `gen` is revoked, `Pi` rotates and
+//!    the DGM archive keeps the new branch.
+//!
+//! A healthy node stays silent: `Proof of Silence`.
+
+use anyhow::{anyhow, Context, Result};
+use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, MiniFlowLenia};
+use epoch_crypto::{blind_grant, state_pcd_digest, RevocationRegistry, SlotAuthority};
+use qfhr_probe::{ChiralCommutator, QFhrr4};
+use serde_json::{json, Value};
+use swarm_gossip::{Emit, Envelope, SilencePolicy};
+
+/// Layer 0 metric names, in feed order.
+pub const FEED_KEYS: [&str; 6] = [
+    "myst_quality",
+    "myst_nat",
+    "ocean_alive",
+    "rpc_rtt_ms",
+    "loss_pct",
+    "ttl_left_s",
+];
+
+/// Integer metrics only: a digest never sees a raw float.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedMetrics {
+    pub values: [u32; 6],
+}
+
+impl FeedMetrics {
+    pub fn healthy() -> Self {
+        Self {
+            values: [1, 1, 1, 120, 1, 86_400],
+        }
+    }
+
+    pub fn degraded() -> Self {
+        Self {
+            values: [0, 1, 0, 1_500, 40, 60],
+        }
+    }
+
+    pub fn from_json(text: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(text).context("feed metrics json")?;
+        let mut values = Self::healthy().values;
+        if let Some(object) = value.as_object() {
+            for (index, key) in FEED_KEYS.iter().enumerate() {
+                if let Some(raw) = object.get(*key) {
+                    values[index] = json_u32(raw).unwrap_or(values[index]);
+                }
+            }
+        }
+        Ok(Self { values })
+    }
+
+    pub fn quality(&self) -> u32 {
+        self.values[0]
+    }
+
+    pub fn project(&self) -> [u32; 6] {
+        self.values
+    }
+}
+
+fn json_u32(value: &Value) -> Option<u32> {
+    if let Some(number) = value.as_u64() {
+        return Some(number.min(u32::MAX as u64) as u32);
+    }
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() {
+            return Some(number.max(0.0).min(u32::MAX as f64) as u32);
+        }
+    }
+    if let Some(flag) = value.as_bool() {
+        return Some(u32::from(flag));
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(number) = text.parse::<f64>() {
+            if number.is_finite() {
+                return Some(number.max(0.0).min(u32::MAX as f64) as u32);
+            }
+        }
+        return match text.trim().to_ascii_lowercase().as_str() {
+            "ok" | "up" | "alive" | "true" | "running" => Some(1),
+            "down" | "dead" | "false" => Some(0),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// 4-bit feed vector `F`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedVector {
+    pub phases: Vec<u8>,
+    pub metrics: FeedMetrics,
+}
+
+/// Layer 0 sensors -> `F` phases.
+#[derive(Debug, Clone)]
+pub struct FeedEncoder {
+    qf: QFhrr4,
+}
+
+impl Default for FeedEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeedEncoder {
+    pub fn new() -> Self {
+        Self {
+            qf: QFhrr4::new(256),
+        }
+    }
+
+    pub fn encode(&self, metrics: &FeedMetrics) -> FeedVector {
+        let v = metrics.project();
+        let seed = format!(
+            "feed:q{}:nat{}:ocean{}:rtt{}:loss{}:ttl{}",
+            v[0], v[1], v[2], v[3], v[4], v[5]
+        );
+        FeedVector {
+            phases: self.qf.from_seed(&seed),
+            metrics: *metrics,
+        }
+    }
+}
+
+/// A neighbour's claim about its epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub gen: u64,
+    pub digest: [u8; 32],
+}
+
+impl Claim {
+    /// Optional `gen` / `pcd_digest` (hex) keys in the metrics JSON.
+    pub fn from_json(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let object = value.as_object()?;
+        let gen = object.get("gen").and_then(json_u32).map(u64::from)?;
+        let digest = object
+            .get("pcd_digest")
+            .and_then(Value::as_str)
+            .and_then(hex32)?;
+        Some(Self { gen, digest })
+    }
+}
+
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Report of the three-valve gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateReport {
+    /// (a) qFHRR anomaly or a CfC handoff decision.
+    pub anomaly: bool,
+    /// (b) Casimir Gap: same generation, same digest, not revoked.
+    pub casimir: bool,
+    /// (c) Biscuit token valid for this slot and still inside its TTL.
+    pub auth: bool,
+}
+
+impl GateReport {
+    pub fn opened(&self) -> bool {
+        self.anomaly && self.casimir && self.auth
+    }
+}
+
+/// One node of the closed loop.
+pub struct Organism {
+    pub node_id: String,
+    pub gen: u64,
+    pub authority: SlotAuthority,
+    pub registry: RevocationRegistry,
+    pub archive: DgmArchive,
+    pub lenia: MiniFlowLenia,
+    pub asal: AsalNovelty,
+    pub encoder: FeedEncoder,
+    pub policy: SilencePolicy,
+    /// Digest the node committed to at the end of the last tick.
+    pub committed: [u8; 32],
+}
+
+impl Organism {
+    pub fn new(node_id: &str) -> Self {
+        let lenia = MiniFlowLenia::new();
+        let encoder = FeedEncoder::new();
+        let phases = encoder.encode(&FeedMetrics::healthy()).phases;
+        let committed = state_pcd_digest(1, lenia.distill_to_logic_ca(), &phases);
+        Self {
+            node_id: node_id.to_string(),
+            gen: 1,
+            authority: SlotAuthority::new(),
+            registry: RevocationRegistry::new(),
+            archive: DgmArchive::new(),
+            lenia,
+            asal: AsalNovelty::new(node_id),
+            encoder,
+            policy: SilencePolicy::new(),
+            committed,
+        }
+    }
+
+    /// One closed-loop tick. `claim` is what a neighbour asserts; `None` means
+    /// "the local sensors", so the node vouches for its own epoch.
+    pub fn tick(
+        &mut self,
+        metrics: &FeedMetrics,
+        claim: Option<Claim>,
+        now: u64,
+    ) -> Result<Value> {
+        let feed = self.encoder.encode(metrics);
+        let claim = claim.unwrap_or(Claim {
+            gen: self.gen,
+            digest: self.committed,
+        });
+
+        // 1. Chiral memory and the drift of the feed.
+        let epoch_digest = state_pcd_digest(self.gen, self.lenia.distill_to_logic_ca(), &feed.phases);
+        let commutator = ChiralCommutator::from_epoch(&epoch_digest);
+        let qf = commutator.qfhrr();
+        let k = qf.from_seed(&format!("epoch:{}:{}", self.gen, self.node_id));
+        let w = qf.from_seed(&format!("weights:cfc:dgm:{:?}", self.archive.best().id));
+        let observed = feed.phases.clone();
+        let predicted = qf.from_seed(&format!("feed:expected:{}", self.gen));
+        let message = commutator.message_128(&k, &w, &observed);
+        let feed_mismatch = commutator.feed_mismatch(&predicted, &observed, 0.6);
+
+        // 2. CfC decision from the same integer metrics.
+        let v = metrics.project();
+        let input = [
+            v[3] as f32,
+            v[4] as f32,
+            v[2] as f32,
+            v[1] as f32,
+            v[0] as f32,
+        ];
+        let decision = cfc_granule::decide(input);
+        let prediction_error = if feed_mismatch { 1.0 } else { 0.1 };
+
+        // 3. Substrate: flow-Lenia -> LogicCA -> ASAL novelty -> DGM archive.
+        let observation = observe(
+            &mut self.archive,
+            &mut self.lenia,
+            &self.asal,
+            0.3,
+            prediction_error,
+        );
+
+        // 4. Triple valve.
+        let anomaly = feed_mismatch || decision == Decision::Handoff || v[0] == 0;
+        let casimir = claim.gen == self.gen
+            && claim.digest == self.committed
+            && !self.registry.is_revoked(claim.gen);
+        let token = self
+            .authority
+            .issue(&self.node_id, self.gen, 600, now)
+            .map_err(|denied| anyhow!(denied))?;
+        let auth = self
+            .authority
+            .verify(&token, &self.node_id, claim.gen, now + 1, &self.registry)
+            .is_ok();
+        let gate = GateReport {
+            anomaly,
+            casimir,
+            auth,
+        };
+        let emit = self.policy.decide(feed_mismatch, gate.opened(), false);
+
+        let mut out = json!({
+            "ok": true,
+            "node_id": self.node_id,
+            "gen": self.gen,
+            "quality": v[0],
+            "decision": decision.as_str(),
+            "feed_mismatch": feed_mismatch,
+            "novelty": round3(observation.novelty),
+            "logic_ca": format!("{:08x}", observation.logic_ca),
+            "gate": {
+                "anomaly": gate.anomaly,
+                "casimir": gate.casimir,
+                "auth": gate.auth,
+                "opened": gate.opened(),
+            },
+            "emit": emit != Emit::StaySilent,
+            "chiral_b64_len": message.len(),
+            "committed": hex(&self.committed),
+        });
+
+        if !gate.opened() {
+            let mode = if anomaly { "INHIBITED" } else { "SILENCE" };
+            out["mode"] = json!(mode);
+            return Ok(out);
+        }
+
+        // 5. Handoff: Umbral capsule, RLNC with 30 % loss, epoch rotation.
+        let payload = format!(
+            "state-bundle|node={}|gen={}|ca={:08x}",
+            self.node_id, self.gen, observation.logic_ca
+        )
+        .into_bytes();
+        let grant = blind_grant(&payload, 2, 3).map_err(|denied| anyhow!(denied))?;
+        let umbral_ok = grant.plaintext == payload && grant.proxy_blind;
+
+        let shards = 4;
+        let (packets, k_shards, symbol_len) =
+            stream_transport::encode_generation(&payload, shards, shards * 2, self.gen + 7)
+                .map_err(|err| anyhow!(err))?;
+        let sent = packets.len();
+        let kept = stream_transport::drop_packets(packets, 30, k_shards);
+        let kept_len = kept.len();
+        let decoded = stream_transport::decode_generation(kept, k_shards, symbol_len, payload.len())
+            .map_err(|err| anyhow!(err))?;
+        let rlnc_ok = decoded == payload;
+
+        let envelope = Envelope::new(
+            self.node_id.clone(),
+            self.gen,
+            self.committed,
+            prediction_error,
+            token.clone(),
+            message,
+        );
+        let wire = envelope.encode();
+
+        // Retire the epoch: Casimir Gap closes behind us.
+        self.registry.revoke(self.gen);
+        let retired = self.gen;
+        self.gen += 1;
+        self.committed = state_pcd_digest(self.gen, observation.logic_ca, &feed.phases);
+        let rotated = ChiralCommutator::from_epoch(&self.committed);
+        let old_chiral = qf.from_seed(&format!("epoch:{}:{}", retired, self.node_id));
+        let new_chiral = rotated
+            .qfhrr()
+            .from_seed(&format!("epoch:{}:{}", self.gen, self.node_id));
+        let rotation_gap = rotated.qfhrr().similarity(&old_chiral, &new_chiral);
+
+        out["mode"] = json!("HANDOFF");
+        out["retired_gen"] = json!(retired);
+        out["new_gen"] = json!(self.gen);
+        out["dgm"] = json!({
+            "branches": self.archive.len(),
+            "active": self.archive.active().id,
+            "best_score": round3(self.archive.best().score),
+            "accepted": observation.accepted,
+        });
+        out["umbral"] = json!({
+            "ok": umbral_ok,
+            "threshold": grant.threshold,
+            "shares": grant.shares,
+            "proxy_blind": grant.proxy_blind,
+        });
+        out["rlnc"] = json!({
+            "ok": rlnc_ok,
+            "packets_sent": sent,
+            "packets_kept": kept_len,
+            "loss_pct": 30,
+            "bytes": payload.len(),
+        });
+        out["gossip"] = json!({
+            "wire_bytes": wire.len(),
+            "topic_rotations": 1,
+            "old_clone_similarity": round3(rotation_gap),
+            "revoked": retired,
+        });
+        out["envelope_b64"] = json!(base64_encode(&wire));
+        Ok(out)
+    }
+}
+
+fn round3(value: f32) -> f32 {
+    (value * 1000.0).round() / 1000.0
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Entry point for `layer1-bridge --op swarm-tick --input <json>`.
+pub fn swarm_tick(input: &str, node_id: &str, now: u64) -> Result<Value> {
+    let metrics = FeedMetrics::from_json(input)?;
+    let claim = Claim::from_json(input);
+    let mut organism = Organism::new(node_id);
+    let mut out = organism.tick(&metrics, claim, now)?;
+    out["node_id"] = json!(node_id);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_id() -> &'static str {
+        "node-01"
+    }
+
+    #[test]
+    fn feed_encoder_is_integer_and_separates_feeds() {
+        let encoder = FeedEncoder::new();
+        let healthy = encoder.encode(&FeedMetrics::healthy());
+        let degraded = encoder.encode(&FeedMetrics::degraded());
+        assert_eq!(healthy.phases.len(), 256);
+        assert!(healthy.phases.iter().all(|phase| *phase < 16));
+        assert_ne!(healthy.phases, degraded.phases);
+        assert_eq!(healthy, encoder.encode(&FeedMetrics::healthy()));
+
+        let json = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":true,"rpc_rtt_ms":110.7,"loss_pct":0,"ttl_left_s":86000}"#;
+        let metrics = FeedMetrics::from_json(json).unwrap();
+        assert_eq!(metrics.values, [1, 1, 1, 110, 0, 86_000]);
+    }
+
+    #[test]
+    fn gate_needs_all_three_valves() {
+        assert!(!GateReport {
+            anomaly: true,
+            casimir: false,
+            auth: true
+        }
+        .opened());
+        assert!(!GateReport {
+            anomaly: true,
+            casimir: true,
+            auth: false
+        }
+        .opened());
+        assert!(GateReport {
+            anomaly: true,
+            casimir: true,
+            auth: true
+        }
+        .opened());
+    }
+
+    #[test]
+    fn healthy_tick_stays_silent() {
+        let mut organism = Organism::new(node_id());
+        let out = organism.tick(&FeedMetrics::healthy(), None, 1_000).unwrap();
+        assert_eq!(out["mode"], json!("SILENCE"));
+        assert_eq!(out["emit"], json!(false));
+        assert_eq!(out["gen"], json!(1));
+        assert_eq!(out["gate"]["opened"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn full_organism_e2e() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // 1. Proof of Silence in the healthy state.
+        let mut node_a = Organism::new("nodeA");
+        let quiet = node_a.tick(&FeedMetrics::healthy(), None, 1_000).unwrap();
+        assert_eq!(quiet["mode"], json!("SILENCE"));
+        assert_eq!(quiet["emit"], json!(false));
+        let gen1_digest = node_a.committed;
+
+        // 2. Feed degradation opens the valve.
+        let opened = node_a.tick(&FeedMetrics::degraded(), None, 1_010).unwrap();
+        assert_eq!(opened["mode"], json!("HANDOFF"));
+        assert_eq!(opened["gate"]["anomaly"], json!(true));
+        assert_eq!(opened["gate"]["casimir"], json!(true));
+        assert_eq!(opened["gate"]["auth"], json!(true));
+        assert_eq!(opened["gen"], json!(2), "the dump reports the rotated gen");
+        assert_eq!(opened["retired_gen"], json!(1));
+        assert_eq!(opened["umbral"]["ok"], json!(true));
+        assert_eq!(opened["umbral"]["proxy_blind"], json!(true));
+        assert_eq!(opened["rlnc"]["ok"], json!(true));
+        assert_eq!(opened["rlnc"]["loss_pct"], json!(30));
+        assert!(opened["gossip"]["old_clone_similarity"].as_f64().unwrap() < 0.5);
+        assert!(node_a.registry.is_revoked(1), "old epoch must be revoked");
+
+        // 3. Transfer to nodeB over iroh: envelope + RLNC fragments (30 % loss).
+        let envelope_bytes = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(opened["envelope_b64"].as_str().unwrap())
+                .unwrap()
+        };
+        let payload = b"state-bundle|node=nodeA|gen=1".to_vec();
+        let (packets, k, symbol_len) =
+            stream_transport::encode_generation(&payload, 4, 8, 99).unwrap();
+        let kept = stream_transport::drop_packets(packets, 30, k);
+        assert!(kept.len() < 8, "30 % loss must drop packets");
+        assert!(kept.len() >= k, "must keep at least k coded packets");
+        let mut frames = Vec::new();
+        frames.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&envelope_bytes);
+        frames.extend_from_slice(&(k as u16).to_be_bytes());
+        frames.extend_from_slice(&(symbol_len as u32).to_be_bytes());
+        frames.extend_from_slice(&(kept.len() as u32).to_be_bytes());
+        for packet in kept {
+            let (coefficients, body) = packet.into_vecs();
+            frames.extend_from_slice(&(coefficients.len() as u16).to_be_bytes());
+            frames.extend_from_slice(&coefficients);
+            frames.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&body);
+        }
+
+        let server = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream_transport::bind_server(),
+        )
+        .await
+        .expect("bind timeout")
+        .expect("bind server");
+        let addr = stream_transport::addr_of(&server);
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream_transport::bind_client(),
+        )
+        .await
+        .expect("bind timeout")
+        .expect("bind client");
+        let accept = tokio::spawn(async move {
+            stream_transport::accept_blob(&server, 256 * 1024).await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream_transport::send_blob(&client, addr, &frames),
+        )
+        .await
+        .expect("send timeout")
+        .expect("send");
+        let received = accept.await.expect("accept task").expect("accept blob");
+
+        let mut at = 0usize;
+        let envelope_len =
+            u32::from_be_bytes(received[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let envelope = Envelope::decode(&received[at..at + envelope_len]).expect("envelope");
+        at += envelope_len;
+        assert_eq!(envelope.node_id, "nodeA");
+        assert_eq!(envelope.gen, 1);
+        assert_eq!(envelope.pcd_digest, gen1_digest);
+
+        let remote_k = u16::from_be_bytes(received[at..at + 2].try_into().unwrap()) as usize;
+        at += 2;
+        let remote_symbol_len =
+            u32::from_be_bytes(received[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let count = u32::from_be_bytes(received[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        assert_eq!(remote_k, k);
+        assert_eq!(remote_symbol_len, symbol_len);
+
+        // nodeB rebuilds the coded packets and recovers the 30 %-loss bundle.
+        let mut rebuilt = Vec::with_capacity(count);
+        for _ in 0..count {
+            let coeff_len = u16::from_be_bytes(received[at..at + 2].try_into().unwrap()) as usize;
+            at += 2;
+            let coefficients = received[at..at + coeff_len].to_vec();
+            at += coeff_len;
+            let body_len = u32::from_be_bytes(received[at..at + 4].try_into().unwrap()) as usize;
+            at += 4;
+            let body = received[at..at + body_len].to_vec();
+            at += body_len;
+            rebuilt.push(rlnc_simdx::CodedPacket::from_vecs(coefficients, body));
+        }
+        let recovered = stream_transport::decode_generation(
+            rebuilt,
+            remote_k,
+            remote_symbol_len,
+            payload.len(),
+        )
+        .expect("nodeB decodes with 30 % loss");
+        assert_eq!(recovered, payload);
+
+        // 4. A clone that replays gen=1 dies on the Casimir Gap.
+        let replay = Claim {
+            gen: 1,
+            digest: gen1_digest,
+        };
+        let blocked = node_a.tick(&FeedMetrics::degraded(), Some(replay), 1_020).unwrap();
+        assert_eq!(blocked["mode"], json!("INHIBITED"));
+        assert_eq!(blocked["gate"]["casimir"], json!(false));
+        assert_eq!(blocked["emit"], json!(false));
+        assert_eq!(blocked["gen"], json!(2), "a blocked replay must not rotate");
+    }
+}

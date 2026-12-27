@@ -7,7 +7,10 @@
 //!   layer1-bridge --op biscuit --node-id node-01 --gen 8 --ttl 600
 //!   layer1-bridge --op umbral  --file bundle.bin
 //!   layer1-bridge --op cfc     --rtt 120 --loss 3 --rpc-ok 1 --nat 0.9 --quality 1
+//!   layer1-bridge --op swarm-tick --input '{"myst_quality":1,...}' --node-id node-01
 //!   layer1-bridge --op all
+
+mod organism;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -161,6 +164,19 @@ fn op_cfc(args: &[String]) -> Result<serde_json::Value> {
     }))
 }
 
+fn op_swarm_tick(args: &[String]) -> Result<serde_json::Value> {
+    let raw = arg(args, "--input").unwrap_or_else(|| "{}".to_string());
+    // Inline JSON or a path to a JSON file.
+    let text = if raw.trim_start().starts_with('{') {
+        raw
+    } else {
+        std::fs::read_to_string(&raw).with_context(|| format!("read {raw}"))?
+    };
+    let node_id = arg(args, "--node-id").unwrap_or_else(|| "node-01".to_string());
+    let now = arg_u64(args, "--now", 1_000);
+    organism::swarm_tick(&text, &node_id, now)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let op = arg(&args, "--op").unwrap_or_else(|| "all".to_string());
@@ -169,6 +185,7 @@ fn main() -> Result<()> {
         "biscuit" => op_biscuit(&args),
         "umbral" => op_umbral(&args),
         "cfc" => op_cfc(&args),
+        "swarm-tick" | "swarm_tick" => op_swarm_tick(&args),
         "all" => (|| {
             let mut out = serde_json::Map::new();
             out.insert("rlnc".into(), op_rlnc(&args)?);

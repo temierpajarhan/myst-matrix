@@ -235,13 +235,21 @@ impl DgmArchive {
             .unwrap_or(&self.branches[0])
     }
 
-    /// Offer a trajectory. Keep it only when it is novel enough and healthy
-    /// enough; then make it the active branch. Returns the new branch index.
+    /// Offer a trajectory and make the accepted branch active.
+    ///
+    /// Two separate rules decide:
+    /// * exploit: `score >= best score` — a better strategy is kept even when it
+    ///   is not new at all;
+    /// * explore: `novelty >= MIN_NOVELTY && score >= MIN_SCORE` — a stepping
+    ///   stone may score lower than the best, but it has to be new and healthy.
     pub fn offer(&mut self, novelty: f32, score: f32) -> Option<usize> {
         if !(novelty.is_finite() && score.is_finite()) {
             return None;
         }
-        if novelty < MIN_NOVELTY || score < MIN_SCORE {
+        let best_score = self.best().score;
+        let exploit = score >= best_score;
+        let explore = novelty >= MIN_NOVELTY && score >= MIN_SCORE;
+        if !(exploit || explore) {
             return None;
         }
         let parent = self.best().id.clone();
@@ -355,8 +363,8 @@ mod tests {
 
         let mut archive = DgmArchive::new();
         assert_eq!(archive.len(), 1);
-        // Low novelty: no branch.
-        assert!(archive.offer(0.01, 0.9).is_none());
+        // Low novelty and worse than the best: no branch.
+        assert!(archive.offer(0.01, 0.85).is_none());
         // Novel but sick: no branch.
         assert!(archive.offer(1.8, 0.10).is_none());
         // Novel and stable: kept, and it becomes the active branch.
@@ -364,7 +372,24 @@ mod tests {
         assert_eq!(archive.active().id, format!("b{index}"));
         assert_eq!(archive.active().parent.as_deref(), Some("b0"));
         assert_eq!(archive.len(), 2);
-            assert!(archive.active().epsilon >= 0.45 && archive.active().epsilon <= 0.55);
+        assert!(archive.active().epsilon >= 0.45 && archive.active().epsilon <= 0.55);
+    }
+
+    #[test]
+    fn exploit_rule_keeps_a_better_branch_with_zero_novelty() {
+        let mut archive = DgmArchive::new();
+        // Not novel at all, but better than the root: exploit branch.
+        let index = archive.offer(0.0, 0.95).expect("better score is admitted");
+        assert_eq!(archive.active().id, format!("b{index}"));
+        assert_eq!(archive.len(), 2);
+        // Same score as the new best: still admitted (>= best).
+        assert!(archive.offer(0.0, 0.95).is_some());
+        // Worse and not novel: rejected.
+        assert!(archive.offer(0.0, 0.55).is_none());
+        // Worse but novel enough and healthy: explore stepping stone.
+        assert!(archive.offer(MIN_NOVELTY, 0.60).is_some());
+        // Novel but sick: rejected.
+        assert!(archive.offer(1.9, 0.10).is_none());
     }
 
     #[test]

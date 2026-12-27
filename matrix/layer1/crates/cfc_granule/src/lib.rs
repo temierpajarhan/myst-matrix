@@ -7,14 +7,30 @@
 //!
 //! ABI (fixed offsets in the guest's linear memory):
 //! * `0..20`  – five `f32` inputs: `[rtt_ms, loss_pct, rpc_ok, nat_score, quality]`
+//! * `20`     – `f32` prediction error of the substrate
+//! * `24`     – `u32` epoch word (the `pcd_digest` prefix of the slot)
 //! * `64`     – `f32` membrane state, `68` – `f32` delta time in seconds
+//! * `72`     – `u32` distilled logic-CA mask
+//! * `76`     – `f32` ASAL novelty
 //! * `80`     – `i32` decision (0..3)
+//! * `96`     – 32 `f32` cells of `MiniFlowLenia` (128 bytes)
+//! * `224`    – 128-byte chiral commutator message
+//!
+//! The guest runs the whole loop: CfC step, one flow-Lenia step, the logic-CA
+//! step, the qFHRR novelty and the three-axis commutator message.
 
 /// Number of input features.
 pub const INPUT_FLOATS: usize = 5;
 pub const INPUT_OFFSET: usize = 0;
 pub const STATE_OFFSET: usize = 64;
 pub const DECISION_OFFSET: usize = 80;
+pub const ERROR_OFFSET: usize = 20;
+pub const EPOCH_OFFSET: usize = 24;
+pub const LOGIC_CA_OFFSET: usize = 72;
+pub const NOVELTY_OFFSET: usize = 76;
+pub const CELLS_OFFSET: usize = 96;
+pub const MESSAGE_OFFSET: usize = 224;
+pub const MESSAGE_BYTES: usize = 128;
 
 /// CfC time constant in seconds. The closed-form solution uses `exp(-dt/tau)`.
 pub const TAU_SECONDS: f32 = 30.0;
@@ -124,6 +140,111 @@ pub extern "C" fn layer1_granule_decide() -> i32 {
     }
 }
 
+/// Result of one full granule tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TickOut {
+    pub decision: Decision,
+    pub logic_ca: u32,
+    pub novelty: f32,
+    pub message: [u8; MESSAGE_BYTES],
+}
+
+/// 32-byte epoch digest from one `u32` word: integers only, no floats.
+pub fn epoch_bytes(epoch_word: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let word = epoch_word.to_be_bytes();
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = word[index % 4] ^ (index as u8);
+    }
+    out
+}
+
+/// Whole substrate tick: CfC, flow-Lenia, logic-CA, qFHRR novelty, commutator.
+///
+/// The guest export [`layer1_granule_tick`] runs exactly this function, so the
+/// native tests cover the code that ships inside `cfc_granule.wasm`.
+pub fn tick(
+    state: &mut GranuleState,
+    field: &mut flow_lenia::MiniFlowLenia,
+    input: [f32; INPUT_FLOATS],
+    prediction_error: f32,
+    epoch_word: u32,
+) -> TickOut {
+    let decision = step(state, input, 1.0);
+    let error = if prediction_error.is_finite() {
+        prediction_error.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    field.step(0.2 + 0.08 * error.min(5.0));
+    let logic_ca = flow_lenia::MiniFlowLenia::step_logic_ca(field.distill_to_logic_ca());
+
+    let asal = flow_lenia::AsalNovelty::new("granule");
+    let novelty = asal.measure(logic_ca, error);
+
+    let commutator = qfhr_probe::ChiralCommutator::with_dim(256, &epoch_bytes(epoch_word));
+    let qf = commutator.qfhrr();
+    let scale = |value: f32| -> i64 { (clamp01(value) * 1000.0) as i64 };
+    let k = qf.from_seed(&format!("epoch:{epoch_word}"));
+    let w = qf.from_seed(&format!(
+        "weights:{}:{}",
+        state.membrane.to_bits(),
+        decision.as_i32()
+    ));
+    let f = qf.from_seed(&format!(
+        "feed:{}:{}:{}:{}:{}",
+        scale(input[0]),
+        scale(input[1]),
+        scale(input[2]),
+        scale(input[3]),
+        scale(input[4])
+    ));
+    let message = commutator.message_128(&k, &w, &f);
+
+    TickOut {
+        decision,
+        logic_ca,
+        novelty,
+        message,
+    }
+}
+
+/// Guest entry point for the full loop.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn layer1_granule_tick() -> i32 {
+    unsafe {
+        let raw = core::slice::from_raw_parts(INPUT_OFFSET as *const f32, INPUT_FLOATS);
+        let input = [raw[0], raw[1], raw[2], raw[3], raw[4]];
+        let state_ptr = STATE_OFFSET as *mut f32;
+        let mut state = GranuleState {
+            membrane: *state_ptr,
+        };
+        let prediction_error = *(ERROR_OFFSET as *const f32);
+        let epoch_word = *(EPOCH_OFFSET as *const u32);
+        let mut cells = [0.0f32; flow_lenia::CELLS];
+        for (index, cell) in cells.iter_mut().enumerate() {
+            *cell = *(CELLS_OFFSET as *const f32).add(index);
+        }
+        let mut field = flow_lenia::MiniFlowLenia::from_cells(cells);
+        let out = tick(&mut state, &mut field, input, prediction_error, epoch_word);
+
+        *state_ptr = state.membrane;
+        *(DECISION_OFFSET as *mut i32) = out.decision.as_i32();
+        *(LOGIC_CA_OFFSET as *mut u32) = out.logic_ca;
+        *(NOVELTY_OFFSET as *mut f32) = out.novelty;
+        for (index, cell) in field.cells().iter().enumerate() {
+            *(CELLS_OFFSET as *mut f32).add(index) = *cell;
+        }
+        core::ptr::copy_nonoverlapping(
+            out.message.as_ptr(),
+            MESSAGE_OFFSET as *mut u8,
+            MESSAGE_BYTES,
+        );
+        out.decision.as_i32()
+    }
+}
+
 pub mod flow_lenia;
 pub use flow_lenia::{
     observe, AsalNovelty, DgmArchive, DgmBranch, MiniFlowLenia, Observation, CELLS, MIN_NOVELTY,
@@ -164,6 +285,33 @@ mod tests {
         // After one tau, the old membrane value keeps about 1/e.
         let expected = (-1.0f32).exp() + 0.45 * 0.08 + 0.55 * 0.01 + 0.9 + 0.45 + 0.8;
         assert!((state.membrane - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tick_runs_cfc_lenia_ca_and_the_chiral_message() {
+        let mut state = GranuleState::default();
+        let mut field = flow_lenia::MiniFlowLenia::new();
+        let input = [120.0, 1.0, 1.0, 0.9, 1.0];
+        let out = tick(&mut state, &mut field, input, 0.2, 0x00ab_cdef);
+        assert_eq!(out.decision, Decision::Silence);
+        assert_ne!(out.logic_ca, 0);
+        assert!((0.0..=2.0).contains(&out.novelty));
+        assert_eq!(out.message.len(), MESSAGE_BYTES);
+        assert!(out.message.iter().any(|byte| *byte != 0));
+        assert!((field.mass() - 1.0).abs() < 1e-5);
+
+        // Same integer state and inputs -> same lattice and same message.
+        let mut state2 = GranuleState::default();
+        let mut field2 = flow_lenia::MiniFlowLenia::new();
+        let again = tick(&mut state2, &mut field2, input, 0.2, 0x00ab_cdef);
+        assert_eq!(again.logic_ca, out.logic_ca);
+        assert_eq!(again.message, out.message);
+
+        // Another epoch rotates the phase space: a different message.
+        let mut state3 = GranuleState::default();
+        let mut field3 = flow_lenia::MiniFlowLenia::new();
+        let rotated = tick(&mut state3, &mut field3, input, 0.2, 0x00ab_cdf0);
+        assert_ne!(rotated.message, out.message);
     }
 
     #[test]
