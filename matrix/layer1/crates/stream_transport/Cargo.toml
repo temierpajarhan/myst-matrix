@@ -8,3 +8,7 @@ license.workspace = true
 iroh.workspace = true
 rlnc-simdx.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+# iroh 1.7 needs a process-wide rustls provider in tests.
+rustls = { version = "0.23", features = ["ring"] }

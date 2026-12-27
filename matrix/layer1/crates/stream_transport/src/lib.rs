@@ -133,7 +133,6 @@ pub async fn send_blob(
     addr: EndpointAddr,
     blob: &[u8],
 ) -> Result<(), TransportError> {
-    use tokio::io::AsyncWriteExt;
     let connection = endpoint.connect(addr, LAYER1_ALPN).await.map_err(err)?;
     let (mut send, _recv) = connection.open_bi().await.map_err(err)?;
     send.write_all(blob).await.map_err(err)?;
@@ -144,7 +143,6 @@ pub async fn send_blob(
 
 /// Accept one blob, capped at `max_bytes`.
 pub async fn accept_blob(endpoint: &Endpoint, max_bytes: usize) -> Result<Vec<u8>, TransportError> {
-    use tokio::io::AsyncReadExt;
     let incoming = endpoint
         .accept()
         .await
@@ -191,6 +189,8 @@ mod tests {
 
     #[tokio::test]
     async fn iroh_loopback_delivers_bytes() {
+        // iroh 1.7 uses rustls and needs one process-wide crypto provider.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let server = tokio::time::timeout(std::time::Duration::from_secs(30), bind_server())
             .await
             .expect("bind timeout")
