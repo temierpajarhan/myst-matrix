@@ -178,7 +178,8 @@ jobs:
         run: |
           ID_A=""
           for i in $(seq 1 90); do
-            ID_A="$(docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeA python3 - <<'PY' 2>/dev/null || true
+            # -i is required: without it docker exec does not forward the heredoc.
+          ID_A="$(docker exec -i -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeA python3 - <<'PY' 2>/dev/null || true
           import base64, json, os, urllib.request
           auth = "Basic " + base64.b64encode(
               ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
@@ -207,7 +208,7 @@ jobs:
 
       - name: Check KDF unlock semantics on nodeA
         run: |
-          docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+          docker exec -i -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             nodeA python3 - "$ID_A" <<'PY'
           import base64, json, os, sys, urllib.request, urllib.error
           ident = sys.argv[1]
@@ -273,7 +274,7 @@ jobs:
         run: |
           ID_B=""
           for i in $(seq 1 90); do
-            ID_B="$(docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeB python3 - <<'PY' 2>/dev/null || true
+            ID_B="$(docker exec -i -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeB python3 - <<'PY' 2>/dev/null || true
           import base64, json, os, urllib.request
           auth = "Basic " + base64.b64encode(
               ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
@@ -319,7 +320,7 @@ jobs:
           if ok not in (200, 202, 204) or bad != 403:
               sys.exit(1)
           PY
-          docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+          docker exec -i -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             nodeB python3 - "$ID_B" <<'PY'
           import base64, os, sys, urllib.request, urllib.error
           ident = sys.argv[1]
