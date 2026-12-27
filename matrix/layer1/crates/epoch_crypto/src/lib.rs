@@ -11,7 +11,8 @@
 
 use std::collections::BTreeSet;
 
-use biscuit_auth::{Biscuit, PrivateKey, PublicKey};
+use biscuit_auth::builder::AuthorizerBuilder;
+use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, PublicKey};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use umbral_pre::{
@@ -188,12 +189,15 @@ impl SlotAuthority {
     ) -> Result<Vec<u8>, Denied> {
         let node_id = node_id.replace('"', "");
         let expires = now.saturating_add(ttl_secs);
+        let grant = format!("grant(\"{node_id}\", {gen})");
+        let slot_gen = format!("slot_gen({gen})");
+        let exp = format!("expires({expires})");
         let token = Biscuit::builder()
-            .fact(format!("grant(\"{node_id}\", {gen})"))
+            .fact(grant.as_str())
             .map_err(denied)?
-            .fact(format!("slot_gen({gen})"))
+            .fact(slot_gen.as_str())
             .map_err(denied)?
-            .fact(format!("expires({expires})"))
+            .fact(exp.as_str())
             .map_err(denied)?
             .fact("capability(\"tick\")")
             .map_err(denied)?
@@ -210,9 +214,11 @@ impl SlotAuthority {
     ) -> Result<Vec<u8>, Denied> {
         let capability = required_capability.replace('"', "");
         let token = Biscuit::from(token_bytes, self.public).map_err(denied)?;
-        let narrowed = token
-            .append(format!("check if capability(\"{capability}\")"))
+        let check_text = format!("check if capability(\"{capability}\")");
+        let block = BlockBuilder::new()
+            .check(check_text.as_str())
             .map_err(denied)?;
+        let narrowed = token.append(block).map_err(denied)?;
         narrowed.to_vec().map_err(denied)
     }
 
@@ -228,22 +234,18 @@ impl SlotAuthority {
         if revoked.is_revoked(gen) {
             return Err(Denied(format!("slot {gen} is revoked")));
         }
-        let token = Biscuit::from(token_bytes, self.public).map_err(denied)?;
+                let token = Biscuit::from(token_bytes, self.public).map_err(denied)?;
         let node_id = node_id.replace('"', "");
-        let mut authorizer = token.authorizer().map_err(denied)?;
-        authorizer
-            .add_fact(format!("request_node(\"{node_id}\")"))
-            .map_err(denied)?;
-        authorizer
-            .add_fact(format!("request_gen({gen})"))
-            .map_err(denied)?;
-        authorizer.add_fact(format!("now({now})")).map_err(denied)?;
-        authorizer
-            .add_code(
-                "allow if grant($n, $g), request_node($n), request_gen($g);\n\
-                 check if expires($e), now($t), $t <= $e;\n\
-                 check if slot_gen($g), request_gen($g);",
-            )
+        let code = format!(
+            "request_node(\"{node_id}\");\nrequest_gen({gen});\nnow({now});\n\
+             allow if grant($n, $g), request_node($n), request_gen($g);\n\
+             check if expires($e), now($t), $t <= $e;\n\
+             check if slot_gen($g), request_gen($g);"
+        );
+        let mut authorizer = AuthorizerBuilder::new()
+            .code(&code)
+            .map_err(denied)?
+            .build(&token)
             .map_err(denied)?;
         authorizer.authorize().map(|_| ()).map_err(denied)
     }
@@ -273,7 +275,6 @@ pub fn blind_grant(
     let alice_sk = SecretKey::random();
     let alice_pk = alice_sk.public_key();
     let signer = Signer::new(SecretKey::random());
-    let verifying_pk = signer.verifying_key();
     let bob_sk = SecretKey::random();
     let bob_pk = bob_sk.public_key();
 
@@ -285,10 +286,8 @@ pub fn blind_grant(
 
     let kfrags = generate_kfrags(&alice_sk, &bob_pk, &signer, threshold, shares, true, true);
     let mut cfrags = Vec::with_capacity(threshold);
-    for kfrag in kfrags.into_iter().take(threshold) {
-        let verified_kfrag = kfrag
-            .verify(&verifying_pk, Some(&alice_pk), Some(&bob_pk))
-            .map_err(denied)?;
+    // generate_kfrags already returns verified fragments.
+    for verified_kfrag in kfrags.into_iter().take(threshold) {
         cfrags.push(reencrypt(&capsule, verified_kfrag));
     }
 

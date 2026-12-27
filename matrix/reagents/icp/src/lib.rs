@@ -65,10 +65,9 @@ fn post_upgrade() {
 }
 
 fn schedule(seconds: u64) {
-    ic_cdk_timers::set_timer_interval(Duration::from_secs(seconds.max(60)), || {
-        ic_cdk::spawn(async {
-            let _ = tick_inner().await;
-        });
+    // ic-cdk-timers 1.0 takes an async closure; ic_cdk::spawn no longer exists.
+    ic_cdk_timers::set_timer_interval(Duration::from_secs(seconds.max(60)), || async {
+        let _ = tick_inner().await;
     });
 }
 
@@ -146,7 +145,7 @@ async fn tick_inner() -> Result<String, String> {
         .with_expected_transformed_response_bytes(MAX_RESPONSE_BYTES)
         .with_expected_transform_instructions(EXPECTED_TRANSFORM_INSTRUCTIONS)
         .with_transform(TransformContext {
-            function: TransformFunc::new(ic_cdk::api::id(), "transform".to_string()),
+            function: TransformFunc::new(ic_cdk::api::canister_self(), "transform".to_string()),
             context: Vec::new(),
         });
     let cost = request.get_cost();
@@ -156,7 +155,7 @@ async fn tick_inner() -> Result<String, String> {
     let response = request
         .send()
         .await
-        .map_err(|(code, message)| format!("http_request failed: {code:?} {message}"))?;
+        .map_err(|err| format!("http_request failed: {err}"))?;
     let text = String::from_utf8_lossy(&response.body).trim().to_string();
     if text == "{\"ok\":true}" {
         Ok(text)
