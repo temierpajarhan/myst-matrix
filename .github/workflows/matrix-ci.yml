@@ -19,6 +19,8 @@ env:
   IMAGE_TAG: 1.43.8-matrix
   BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
   FALLBACK_STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
+  # TequilAPI is authenticated inside the node; the E2E probes must log in.
+  TEQUILAPI_PASS: "ci-tequilapi-pass"
 
 jobs:
   build:
@@ -167,6 +169,7 @@ jobs:
             -e RPC_PROXY=https://rpc-proxy:8443 \
             -e RPC_PROXY_CA_CERT="$CA_B64" \
             -e BENEFICIARY="$BENEFICIARY" \
+            -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
             "$IMAGE"
 
@@ -174,9 +177,12 @@ jobs:
         run: |
           ID_A=""
           for i in $(seq 1 90); do
-            ID_A="$(docker exec nodeA python3 - <<'PY' 2>/dev/null || true
-          import json, urllib.request
-          with urllib.request.urlopen("http://127.0.0.1:4050/identities", timeout=5) as r:
+            ID_A="$(docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeA python3 - <<'PY' 2>/dev/null || true
+          import base64, json, os, urllib.request
+          auth = "Basic " + base64.b64encode(
+              ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
+          req = urllib.request.Request("http://127.0.0.1:4050/identities", headers={"Authorization": auth})
+          with urllib.request.urlopen(req, timeout=5) as r:
               body = json.loads(r.read() or b"{}")
           ids = body.get("identities") if isinstance(body, dict) else body
           print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
@@ -200,13 +206,16 @@ jobs:
 
       - name: Check KDF unlock semantics on nodeA
         run: |
-          docker exec nodeA python3 - "$ID_A" <<'PY'
-          import json, sys, urllib.request, urllib.error
+          docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+            nodeA python3 - "$ID_A" <<'PY'
+          import base64, json, os, sys, urllib.request, urllib.error
           ident = sys.argv[1]
+          auth = "Basic " + base64.b64encode(
+              ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
           req = urllib.request.Request(
               "http://127.0.0.1:4050/identities/%s/unlock" % ident,
               data=json.dumps({"passphrase": "wrong-passphrase-0123456789abcdef"}).encode(),
-              headers={"Content-Type": "application/json"}, method="PUT")
+              headers={"Content-Type": "application/json", "Authorization": auth}, method="PUT")
           try:
               with urllib.request.urlopen(req, timeout=20) as r:
                   print("unexpected unlock status:", r.status)
@@ -256,15 +265,19 @@ jobs:
             -e RPC_PROXY=https://rpc-proxy:8443 \
             -e RPC_PROXY_CA_CERT="$CA_B64" \
             -e BENEFICIARY="$BENEFICIARY" \
+            -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             "$IMAGE"
 
       - name: Verify nodeB identity equals nodeA and KDF unlock works
         run: |
           ID_B=""
           for i in $(seq 1 90); do
-            ID_B="$(docker exec nodeB python3 - <<'PY' 2>/dev/null || true
-          import json, urllib.request
-          with urllib.request.urlopen("http://127.0.0.1:4050/identities", timeout=5) as r:
+            ID_B="$(docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" nodeB python3 - <<'PY' 2>/dev/null || true
+          import base64, json, os, urllib.request
+          auth = "Basic " + base64.b64encode(
+              ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
+          req = urllib.request.Request("http://127.0.0.1:4050/identities", headers={"Authorization": auth})
+          with urllib.request.urlopen(req, timeout=5) as r:
               body = json.loads(r.read() or b"{}")
           ids = body.get("identities") if isinstance(body, dict) else body
           print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
@@ -280,17 +293,20 @@ jobs:
           echo "ID_B=$ID_B"
           if [ "$ID_B" != "$ID_A" ]; then echo "identity mismatch: $ID_A != $ID_B"; exit 1; fi
           docker exec -i -e STATE_KEY="$(cat "$RUNNER_TEMP/state_key.txt")" -e NODE_ID=node-01 \
+            -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             nodeB python3 - "$ID_B" <<'PY'
-          import hashlib, hmac, json, os, sys, urllib.request, urllib.error
+          import base64, hashlib, hmac, json, os, sys, urllib.request, urllib.error
           ident = sys.argv[1]
           key = os.environ["STATE_KEY"]
           nid = os.environ["NODE_ID"]
           pw = hmac.new(key.encode(), ("keystore:" + nid).encode(), hashlib.sha256).hexdigest()[:32]
+          auth = "Basic " + base64.b64encode(
+              ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
           def unlock(passphrase):
               req = urllib.request.Request(
                   "http://127.0.0.1:4050/identities/%s/unlock" % ident,
                   data=json.dumps({"passphrase": passphrase}).encode(),
-                  headers={"Content-Type": "application/json"}, method="PUT")
+                  headers={"Content-Type": "application/json", "Authorization": auth}, method="PUT")
               try:
                   with urllib.request.urlopen(req, timeout=20) as r:
                       return r.status
@@ -302,13 +318,17 @@ jobs:
           if ok not in (200, 202, 204) or bad != 403:
               sys.exit(1)
           PY
-          docker exec nodeB python3 - "$ID_B" <<'PY'
-          import sys, urllib.request, urllib.error
+          docker exec -e TEQUILAPI_USER=myst -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+            nodeB python3 - "$ID_B" <<'PY'
+          import base64, os, sys, urllib.request, urllib.error
           ident = sys.argv[1]
+          auth = "Basic " + base64.b64encode(
+              ("%s:%s" % (os.environ.get("TEQUILAPI_USER", "myst"), os.environ["TEQUILAPI_PASS"])).encode()).decode()
           try:
-              with urllib.request.urlopen(
-                  "http://127.0.0.1:4050/identities/%s/beneficiary-status" % ident, timeout=10
-              ) as r:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:4050/identities/%s/beneficiary-status" % ident,
+                  headers={"Authorization": auth})
+              with urllib.request.urlopen(req, timeout=10) as r:
                   print("beneficiary-status endpoint:", r.status, r.read().decode()[:200])
           except urllib.error.HTTPError as exc:
               print("beneficiary-status endpoint:", exc.code)

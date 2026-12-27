@@ -111,7 +111,9 @@ pub fn drop_packets(packets: Vec<CodedPacket>, loss_pct: u32, k: usize) -> Vec<C
 /// Bind a server endpoint for the coded stream (no open inbound ports needed:
 /// iroh uses QUIC hole punching, plus a relay transport when configured).
 pub async fn bind_server() -> Result<Endpoint, TransportError> {
-    Endpoint::builder(presets::Empty)
+    // N0 is the documented preset: it configures relay, discovery and the TLS
+    // crypto provider that iroh 1.7 needs before a bind.
+    Endpoint::builder(presets::N0)
         .alpns(vec![LAYER1_ALPN.to_vec()])
         .bind()
         .await
@@ -120,7 +122,7 @@ pub async fn bind_server() -> Result<Endpoint, TransportError> {
 
 /// Bind a client endpoint.
 pub async fn bind_client() -> Result<Endpoint, TransportError> {
-    Endpoint::bind(presets::Empty).await.map_err(err)
+    Endpoint::bind(presets::N0).await.map_err(err)
 }
 
 pub fn addr_of(endpoint: &Endpoint) -> EndpointAddr {
