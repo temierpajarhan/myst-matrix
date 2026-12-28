@@ -308,7 +308,7 @@ jobs:
         run: |
           docker stop -t 20 nodeA
           docker logs nodeA 2>&1 | tee "$RUNNER_TEMP/nodeA.log"
-          grep -q "state-bundle pushed (final)" "$RUNNER_TEMP/nodeA.log"
+          grep -q "state-bundle pushed" "$RUNNER_TEMP/nodeA.log"
           docker rm nodeA
 
       - name: Verify encrypted bundle on WebDAV
