@@ -2116,9 +2116,13 @@ class Orchestrator:
             "loss_pct": 0,
             "ttl_left_s": self.locks.ttl_remaining(slot.node_id),
         }
-        organism = layer1_call(
-            "swarm-tick", input=json.dumps(metrics), node_id=slot.node_id,
-            cwasm=layer1_cwasm(), state_file=layer1_state_file(slot.node_id))
+        granule = {}
+        if os.path.isfile(layer1_cwasm()):
+            # Continuous CfC / Flow-Lenia memory of this slot.
+            granule = {"cwasm": layer1_cwasm(),
+                       "state_file": layer1_state_file(slot.node_id)}
+        organism = layer1_call("swarm-tick", input=json.dumps(metrics),
+                               node_id=slot.node_id, **granule)
         if organism and organism.get("ok"):
             out["swarm"] = organism.get("mode")
             out["swarm_gen"] = organism.get("gen")

@@ -196,7 +196,7 @@ fn build_envelope(cfg: &Config, gen: u64, kind: &str) -> Result<Envelope> {
         "expired" => (cfg.authority.issue(&cfg.from_node, gen, 600, 1_000), gen),
         // A record from the previous epoch travels on the current topic.
         "stale" => {
-            let old = gen.saturating_sub(1).max(1);
+            let old = gen.saturating_sub(1);
             (cfg.authority.issue(&cfg.from_node, old, 600, 4_900), old)
         }
         other => bail!("unknown send kind {other}"),
@@ -227,8 +227,16 @@ async fn run_sender(
                     .ok_or_else(|| anyhow!("join needs a generation"))?
                     .parse()
                     .context("join gen")?;
-                // No bootstrap: the receiver dials us.
-                let slot = join_topic(gossip, cfg, gen, Vec::new()).await?;
+                // No bootstrap on the first join: the receiver dials us. After a
+                // rotation the receiver is already on the new topic, so its
+                // endpoint is passed as the bootstrap for `gen + 1`.
+                let peers: Vec<EndpointId> = match parts.next() {
+                    Some(text) => vec![text
+                        .parse::<EndpointId>()
+                        .with_context(|| format!("parse join peer {text}"))?],
+                    None => Vec::new(),
+                };
+                let slot = join_topic(gossip, cfg, gen, peers).await?;
                 slots.insert(gen, slot);
             }
             Some("send") => {

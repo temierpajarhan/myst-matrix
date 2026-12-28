@@ -162,15 +162,11 @@ def main() -> int:
         check(expired.get("accepted") is False, "process B rejects an expired Biscuit token")
         check(expired.get("reason") == "biscuit", "expired token is rejected by the TTL check")
 
-        node_a.send("send 1 stale")
-        stale = node_b.expect(lambda e: e.get("event") == "received", what="stale generation")
-        check(stale.get("accepted") is False, "process B rejects a message from an old gen")
-        check(stale.get("reason") == "stale_gen", "old gen is rejected before the gate opens")
-
-        node_a.send("join 2")
+        # Rotation: B leaves gen 1 first, then both dial the gen+1 topic.
+        node_b.send("join 2")
+        node_a.send(f"join 2 {ready_b['endpoint_id']}")
         a2 = node_a.expect(lambda e: e.get("event") == "joined" and e.get("gen") == 2,
                            what="join gen 2 on A")
-        node_b.send("join 2")
         b2 = node_b.expect(lambda e: e.get("event") == "joined" and e.get("gen") == 2,
                            what="join gen 2 on B")
         check(a2.get("topic") != joined_a.get("topic"), "the gen+1 topic differs from gen 1")
@@ -182,6 +178,13 @@ def main() -> int:
         rotated = node_b.expect(lambda e: e.get("event") == "received", what="gen 2 envelope")
         check(rotated.get("accepted") is True, "process B accepts an envelope of gen 2")
         check(rotated.get("gen") == 2, "the accepted envelope carries gen 2")
+
+        # An old-gen record travels on the current topic and must be refused.
+        node_a.send("send 2 stale")
+        stale = node_b.expect(lambda e: e.get("event") == "received" and e.get("gen") == 1,
+                              what="stale generation")
+        check(stale.get("accepted") is False, "process B rejects a message from an old gen")
+        check(stale.get("reason") == "stale_gen", "old gen is rejected before the gate opens")
 
         # The old topic is left: a gen 1 envelope must not be delivered.
         node_a.send("send 1 valid")
