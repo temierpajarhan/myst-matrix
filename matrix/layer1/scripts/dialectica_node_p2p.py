@@ -73,13 +73,22 @@ def main():
         ready = minus.next_event(60)
         assert ready.get("event") == "ready" and ready.get("role") == "minus"
         endpoint_id = ready["endpoint_id"]
+        addrs = ready.get("addrs") or []
+        relay = ready.get("relay_url")
         print(f"MINUS_ENDPOINT={endpoint_id}", flush=True)
+        print(f"MINUS_ADDRS={addrs}", flush=True)
+        print(f"MINUS_RELAY={relay}", flush=True)
 
         import time as _t
         _t.sleep(2)
-        plus = Node("plus", [bridge, "--op", "dialectica-node", "--role", "plus",
-                             "--text", args.text, "--gen", str(args.gen),
-                             "--peer", endpoint_id])
+        plus_cmd = [bridge, "--op", "dialectica-node", "--role", "plus",
+                    "--text", args.text, "--gen", str(args.gen),
+                    "--peer-id", endpoint_id]
+        if addrs:
+            plus_cmd += ["--peer-addr", ",".join(addrs)]
+        if relay:
+            plus_cmd += ["--peer-relay", relay]
+        plus = Node("plus", plus_cmd)
         plus.wait_exit(45)
         minus.wait_exit(45)
 

@@ -1,20 +1,18 @@
 //! Two-process networked dialectica handshake over a direct iroh QUIC stream
 //! (ALPN = `layer1/dialectica/1`). Each role is a separate OS process.
 //!
-//! * `--role minus` (Pole `-`, listener): binds an iroh endpoint, accepts one
-//!   connection, receives the distilled payload, runs the triple valve
-//!   (CoeffectBudget, `granule://<blake3>`, Casimir Gap stale-gen rejection),
-//!   computes `bwd_feedback` and sends it back.
-//! * `--role plus` (Pole `+`, initiator): distills the phenotype, connects to
-//!   Pole `-` via `--peer <EndpointId>` (with retries), sends the payload, waits
-//!   for `bwd_feedback` and reports the mutated phenotype for `gen + 1`.
+//! `minus` prints its full `EndpointAddr` (id + direct socket addrs + relay
+//! url) so `plus` connects directly without DNS/relay discovery.
 
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use epoch_crypto::{reversible_distill, CoeffectBudget, RevocationRegistry, SlotAuthority};
 use iroh::endpoint::presets;
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -53,15 +51,37 @@ async fn run_async(args: &[String]) -> Result<()> {
     if role == "minus" {
         run_minus(&endpoint, &bytes, gen, key).await
     } else {
-        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointId> required"))?;
-        let peer: iroh::EndpointId = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
+        let peer_id_text = arg(args, "--peer-id").ok_or_else(|| anyhow!("--peer-id required"))?;
+        let peer_id: EndpointId = peer_id_text.trim().parse().with_context(|| format!("parse peer-id {peer_id_text}"))?;
+        let peer_addrs: Vec<SocketAddr> = arg(args, "--peer-addr")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse())
+            .collect::<Result<Vec<_>, _>>()
+            .context("parse peer-addr")?;
+        let peer_relay = arg(args, "--peer-relay").filter(|s| !s.trim().is_empty());
+        let peer = EndpointAddr {
+            id: peer_id,
+            addrs: peer_addrs.into_iter().collect(),
+            relay_url: peer_relay.and_then(|s| s.trim().parse().ok()),
+        };
         run_plus(&endpoint, &bytes, gen, key, peer).await
     }
 }
 
 async fn run_minus(endpoint: &Endpoint, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
-    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
-    // Flush so the driver sees ready immediately.
+    let addr = endpoint.addr();
+    let addrs: Vec<String> = addr.addrs.iter().map(|a| a.to_string()).collect();
+    let relay = addr.relay_url.as_ref().map(|r| r.to_string());
+    println!("{}", json!({
+        "event": "ready",
+        "role": "minus",
+        "endpoint_id": endpoint.id().to_string(),
+        "addrs": addrs,
+        "relay_url": relay,
+        "pid": std::process::id(),
+    }));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
 
@@ -128,12 +148,11 @@ async fn run_minus(endpoint: &Endpoint, _bytes: &[u8], gen: u64, key: &[u8]) -> 
     }));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    // Keep connection alive briefly.
     tokio::time::sleep(Duration::from_secs(1)).await;
     Ok(())
 }
 
-async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointId) -> Result<()> {
+async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: EndpointAddr) -> Result<()> {
     let distilled = reversible_distill::poly_distill(bytes, key);
     let granule = cfc_granule::runner::granule_id(bytes);
     if !cfc_granule::runner::verify_granule_id(bytes, &granule) {
@@ -147,10 +166,10 @@ async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer:
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, ALPN)).await {
+        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer.clone(), ALPN)).await {
             Ok(Ok(c)) => { conn = Some(c); break; }
-            Ok(Err(e)) => { last_err = e.to_string(); }
-            Err(_) => { last_err = "connect timeout".to_string(); }
+            Ok(Err(e)) => { last_err = e.to_string(); eprintln!("connect attempt {attempt}: {e}"); }
+            Err(_) => { last_err = "connect timeout".to_string(); eprintln!("connect attempt {attempt}: timeout"); }
         }
     }
     let conn = conn.ok_or_else(|| anyhow!("connect failed: {last_err}"))?;
@@ -188,7 +207,7 @@ async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer:
         "distilled_bytes": distilled.len(),
         "feedback_bytes": feedback.len(),
         "mutated_bytes": mutated.len(),
-        "peer": peer.to_string(),
+        "peer": peer.id.to_string(),
     }));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
