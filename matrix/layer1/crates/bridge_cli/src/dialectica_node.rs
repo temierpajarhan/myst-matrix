@@ -63,8 +63,6 @@ async fn run_async(args: &[String]) -> Result<()> {
 async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
     let endpoint_id = endpoint.id();
     println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint_id.to_string(), "pid": std::process::id()}));
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
 
     // Accept one connection.
     let incoming = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -124,7 +122,6 @@ async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> R
         "feedback_bytes": feedback.len(),
         "rtt_jitter_ms": jitter,
     }));
-    let _ = std::io::stdout().flush();
     Ok(())
 }
 
@@ -171,6 +168,5 @@ async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer:
         "mutated_bytes": mutated.len(),
         "peer": peer.to_string(),
     }));
-    let _ = std::io::stdout().flush();
     Ok(())
 }
