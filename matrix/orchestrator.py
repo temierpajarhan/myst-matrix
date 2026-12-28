@@ -1064,7 +1064,8 @@ class DockerDriver(Driver):
         try:
             args = [
                 "run", "-d", "--name", name, "--restart", "unless-stopped",
-                "--mount", "type=tmpfs,destination=/var/lib/mysterium-node,tmpfs-size=256m",
+                # exec is required: Holonomy runs layer1-bridge from this RAM mount
+                "--tmpfs", "/var/lib/mysterium-node:rw,exec,size=256m",
                 "--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID",
                 "--device", "/dev/net/tun",
                 "--label", f"matrix.node_id={node_id}",
