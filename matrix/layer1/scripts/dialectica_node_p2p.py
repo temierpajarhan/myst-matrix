@@ -80,8 +80,8 @@ def main():
         plus = Node("plus", [bridge, "--op", "dialectica-node", "--role", "plus",
                              "--text", args.text, "--gen", str(args.gen),
                              "--peer", endpoint_id])
-        plus.wait_exit(120)
-        minus.wait_exit(120)
+        plus.wait_exit(45)
+        minus.wait_exit(45)
 
         # Collect plus result
         plus_result = None

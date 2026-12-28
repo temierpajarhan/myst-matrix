@@ -156,7 +156,8 @@ jobs:
 
       - name: layer1-bridge --op dialectica-node (two OS processes, iroh, bwd_feedback, stale gen rejection)
         run: |
-          python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3
+          timeout 90s python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3
+          echo "DIALECTICA_NODE_EXIT=$?"
 
       - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
         run: |
