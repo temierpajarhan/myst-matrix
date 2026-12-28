@@ -1,5 +1,6 @@
-//! Two-process networked dialectica handshake over a direct iroh QUIC stream
-//! (ALPN = `layer1/dialectica/1`). Each role is a separate OS process.
+//! Two-process networked dialectica handshake over `iroh-gossip`. Each role is
+//! a separate OS process. `minus` prints ready immediately so the driver can
+//! start `plus`; both sides bound their `joined()` waits with a timeout.
 
 use std::time::Duration;
 
@@ -7,15 +8,16 @@ use anyhow::{anyhow, bail, Context, Result};
 use epoch_crypto::{reversible_distill, CoeffectBudget, RevocationRegistry, SlotAuthority};
 use iroh::endpoint::presets;
 use iroh::Endpoint;
+use iroh_gossip::GossipReceiver;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use swarm_gossip::{net, topic_for_slot};
+use tokio_stream::StreamExt;
 
 use crate::{arg, arg_u64};
 
-const ALPN: &[u8] = b"layer1/dialectica/1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const RETRIES: usize = 8;
+const DIGEST: [u8; 32] = [7u8; 32];
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+const RECV_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn run(args: &[String]) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -36,52 +38,49 @@ async fn run_async(args: &[String]) -> Result<()> {
     let gen = arg_u64(args, "--gen", 1);
     let key = b"master-key-for-dialectica-tests";
 
-    let endpoint = Endpoint::builder(presets::N0)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .context("bind iroh")?;
+    let endpoint = Endpoint::bind(presets::N0).await.context("bind iroh")?;
+    let (gossip, router) = net::spawn(endpoint.clone()).await.map_err(|e| anyhow!(e))?;
 
-    if role == "minus" {
-        run_minus(&endpoint, &bytes, gen, key).await
+    let res = if role == "minus" {
+        run_minus(&endpoint, &gossip, &bytes, gen, key).await
     } else {
         let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointId> required"))?;
         let peer: iroh::EndpointId = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
-        run_plus(&endpoint, &bytes, gen, key, peer).await
-    }
+        run_plus(&endpoint, &gossip, &bytes, gen, key, peer).await
+    };
+    let _ = router.shutdown().await;
+    res
 }
 
-async fn run_minus(endpoint: &Endpoint, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
-    // Give the discovery service a moment to publish our address.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
     println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
 
-    // Accept one connection.
-    let incoming = tokio::time::timeout(CONNECT_TIMEOUT * 4, endpoint.accept())
+    let topic = topic_for_slot(&DIGEST, gen);
+    let mut subscriber = gossip.subscribe(iroh_gossip::TopicId::from_bytes(topic), vec![])
         .await
-        .context("accept timeout")?
-        .ok_or_else(|| anyhow!("no incoming connection"))?;
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, incoming)
-        .await
-        .context("incoming timeout")?
-        .context("incoming accept")?;
-    let (mut send, mut recv) = tokio::time::timeout(IO_TIMEOUT, conn.accept_bi())
-        .await
-        .context("accept_bi timeout")?
-        .context("accept_bi")?;
+        .map_err(|e| anyhow!(e.to_string()))?;
+    match tokio::time::timeout(JOIN_TIMEOUT, subscriber.joined()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => bail!("minus join: {e}"),
+        Err(_) => bail!("minus join timeout"),
+    }
+    let (sender, mut receiver) = subscriber.split();
 
-    // Read payload (length-prefixed).
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut len_buf))
-        .await
-        .context("read len timeout")??;
-    let n = u32::from_be_bytes(len_buf) as usize;
-    let mut payload = vec![0u8; n];
-    tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut payload))
-        .await
-        .context("read payload timeout")??;
+    // Wait for payload from plus.
+    let payload = loop {
+        match tokio::time::timeout(RECV_TIMEOUT, receiver.next()).await {
+            Ok(Some(Ok(iroh_gossip::Event::Received(msg)))) => {
+                let data = msg.content.to_vec();
+                if data.starts_with(b"P:") { break data[2..].to_vec(); }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => bail!("gossip recv error: {e}"),
+            Ok(None) => bail!("gossip stream ended"),
+            Err(_) => bail!("timeout waiting for payload"),
+        }
+    };
 
     // Triple valve.
     let budget = CoeffectBudget { max_handoffs: 4, max_ticks: 100, max_bytes: 1_000_000 };
@@ -104,11 +103,10 @@ async fn run_minus(endpoint: &Endpoint, _bytes: &[u8], gen: u64, key: &[u8]) -> 
     // Compute bwd_feedback for gen+1.
     let (_d, feedback) = reversible_distill::fwd(&payload, gen + 1);
 
-    // Send feedback (length-prefixed).
-    let flen = (feedback.len() as u32).to_be_bytes();
-    tokio::time::timeout(IO_TIMEOUT, send.write_all(&flen)).await.context("write flen timeout")??;
-    tokio::time::timeout(IO_TIMEOUT, send.write_all(&feedback)).await.context("write feedback timeout")??;
-    let _ = send.finish();
+    // Broadcast feedback.
+    let mut msg = b"F:".to_vec();
+    msg.extend_from_slice(&feedback);
+    sender.broadcast(msg.into()).await.map_err(|e| anyhow!(e.to_string()))?;
 
     println!("{}", json!({
         "ok": true,
@@ -121,53 +119,49 @@ async fn run_minus(endpoint: &Endpoint, _bytes: &[u8], gen: u64, key: &[u8]) -> 
     }));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Give plus time to receive.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     Ok(())
 }
 
-async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointId) -> Result<()> {
+async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointId) -> Result<()> {
     let distilled = reversible_distill::poly_distill(bytes, key);
     let granule = cfc_granule::runner::granule_id(bytes);
     if !cfc_granule::runner::verify_granule_id(bytes, &granule) {
         bail!("granule content address mismatch");
     }
 
-    // Connect with retries.
-    let mut conn = None;
-    let mut last_err = String::new();
-    for attempt in 0..RETRIES {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, ALPN)).await {
-            Ok(Ok(c)) => { conn = Some(c); break; }
-            Ok(Err(e)) => { last_err = e.to_string(); eprintln!("connect attempt {attempt}: {e}"); }
-            Err(_) => { last_err = "connect timeout".to_string(); eprintln!("connect attempt {attempt}: timeout"); }
-        }
+    let topic = topic_for_slot(&DIGEST, gen);
+    let mut subscriber = gossip.subscribe(iroh_gossip::TopicId::from_bytes(topic), vec![peer])
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    match tokio::time::timeout(JOIN_TIMEOUT, subscriber.joined()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => bail!("plus join: {e}"),
+        Err(_) => bail!("plus join timeout"),
     }
-    let conn = conn.ok_or_else(|| anyhow!("connect failed: {last_err}"))?;
+    let (sender, mut receiver) = subscriber.split();
+    // Let the mesh settle.
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let (mut send, mut recv) = tokio::time::timeout(IO_TIMEOUT, conn.open_bi())
-        .await
-        .context("open_bi timeout")?
-        .context("open_bi")?;
+    // Broadcast payload.
+    let mut msg = b"P:".to_vec();
+    msg.extend_from_slice(&distilled);
+    sender.broadcast(msg.into()).await.map_err(|e| anyhow!(e.to_string()))?;
 
-    // Send payload (length-prefixed).
-    let plen = (distilled.len() as u32).to_be_bytes();
-    tokio::time::timeout(IO_TIMEOUT, send.write_all(&plen)).await.context("write plen timeout")??;
-    tokio::time::timeout(IO_TIMEOUT, send.write_all(&distilled)).await.context("write payload timeout")??;
-    let _ = send.finish();
-
-    // Read feedback (length-prefixed).
-    let mut flen_buf = [0u8; 4];
-    tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut flen_buf))
-        .await
-        .context("read flen timeout")??;
-    let fn_ = u32::from_be_bytes(flen_buf) as usize;
-    let mut feedback = vec![0u8; fn_];
-    tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut feedback))
-        .await
-        .context("read feedback timeout")??;
+    // Wait for feedback.
+    let feedback = loop {
+        match tokio::time::timeout(RECV_TIMEOUT, receiver.next()).await {
+            Ok(Some(Ok(iroh_gossip::Event::Received(m)))) => {
+                let data = m.content.to_vec();
+                if data.starts_with(b"F:") { break data[2..].to_vec(); }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => bail!("gossip recv error: {e}"),
+            Ok(None) => bail!("gossip stream ended"),
+            Err(_) => bail!("timeout waiting for feedback"),
+        }
+    };
 
     let mutated = reversible_distill::bwd_feedback(bytes, &feedback, gen + 1);
 
