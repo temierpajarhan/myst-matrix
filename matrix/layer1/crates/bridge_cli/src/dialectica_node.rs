@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use epoch_crypto::{reversible_distill, CoeffectBudget, RevocationRegistry, SlotAuthority};
 use iroh::endpoint::presets;
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -54,15 +54,14 @@ async fn run_async(args: &[String]) -> Result<()> {
     if role == "minus" {
         run_minus(&endpoint, &bytes, gen, key).await
     } else {
-        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointAddr> is required for plus"))?;
-        let peer: iroh::EndpointAddr = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
+        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointId> is required for plus"))?;
+        let peer: EndpointId = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
         run_plus(&endpoint, &bytes, gen, key, peer).await
     }
 }
 
 async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
-    let endpoint_addr = endpoint.addr();
-    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "endpoint_addr": endpoint_addr.to_string(), "pid": std::process::id()}));
+    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
 
     // Accept one connection.
     let incoming = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -125,7 +124,7 @@ async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> R
     Ok(())
 }
 
-async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointAddr) -> Result<()> {
+async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: EndpointId) -> Result<()> {
     // Distill phenotype.
     let distilled = reversible_distill::poly_distill(bytes, key);
     let granule = cfc_granule::runner::granule_id(bytes);
@@ -133,11 +132,20 @@ async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer:
         bail!("granule content address mismatch");
     }
 
-    // Connect to minus.
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, ALPN))
-        .await
-        .context("connect timeout")?
-        .context("connect")?;
+    // Connect to minus (retry a few times: discovery needs a moment).
+    let mut last_err = None;
+    let mut conn = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(peer, ALPN)).await {
+            Ok(Ok(c)) => { conn = Some(c); break; }
+            Ok(Err(e)) => { last_err = Some(e.to_string()); }
+            Err(_) => { last_err = Some("connect timeout".to_string()); }
+        }
+    }
+    let conn = conn.ok_or_else(|| anyhow!(last_err.unwrap_or_else(|| "connect failed".to_string())))?;
     let (mut send, mut recv) = conn.open_bi().await.context("open bi stream")?;
 
     // Send distilled payload (length-prefixed).
