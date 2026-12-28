@@ -19,6 +19,7 @@ use iroh_gossip::GossipReceiver;
 use serde_json::json;
 use tokio_stream::StreamExt;
 use swarm_gossip::{net, topic_for_slot};
+use iroh_gossip::TopicId;
 
 use crate::{arg, arg_u64};
 
@@ -63,7 +64,13 @@ async fn run_async(args: &[String]) -> Result<()> {
 
 async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
     let topic = topic_for_slot(&DIGEST, gen);
-    let (sender, mut receiver) = net::join(gossip, topic, vec![]).await.map_err(|e| anyhow!(e))?;
+    let mut subscriber = gossip.subscribe(TopicId::from_bytes(topic), vec![]).await.map_err(|e| anyhow!(e.to_string()))?;
+    match tokio::time::timeout(JOIN_TIMEOUT, subscriber.joined()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => bail!("join minus: {e}"),
+        Err(_) => bail!("join minus: timeout"),
+    }
+    let (sender, mut receiver) = subscriber.split();
     println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
 
     // Wait for payload from plus.
@@ -127,8 +134,13 @@ async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8
     }
 
     let topic = topic_for_slot(&DIGEST, gen);
-    let (sender, mut receiver) = net::join(gossip, topic, vec![peer]).await.map_err(|e| anyhow!(e))?;
-    let _ = tokio::time::timeout(JOIN_TIMEOUT, receiver.joined()).await;
+    let mut subscriber = gossip.subscribe(TopicId::from_bytes(topic), vec![peer]).await.map_err(|e| anyhow!(e.to_string()))?;
+    match tokio::time::timeout(JOIN_TIMEOUT, subscriber.joined()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => bail!("join plus: {e}"),
+        Err(_) => bail!("join plus: timeout"),
+    }
+    let (sender, mut receiver) = subscriber.split();
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     // Broadcast payload.
