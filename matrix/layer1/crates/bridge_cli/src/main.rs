@@ -14,6 +14,7 @@
 //!   layer1-bridge --op force-mutate --node node-02 --params '{"reason":"manual"}'
 //!   layer1-bridge --op all
 
+mod dialectica_node;
 mod lineage;
 mod organism;
 mod swarm_node;
@@ -352,6 +353,10 @@ fn main() -> Result<()> {
         "swarm-node" | "swarm_node" => {
             swarm_node::run(&args)?;
             Ok(json!({"ok": true, "op": "swarm-node"}))
+        }
+        "dialectica-node" | "dialectica_node" => {
+            dialectica_node::run(&args)?;
+            Ok(json!({"ok": true, "op": "dialectica-node"}))
         }
         "all" => (|| {
             let mut out = serde_json::Map::new();

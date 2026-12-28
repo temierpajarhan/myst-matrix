@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Live test: upload cfc_granule.wasm.zst to Arweave via ArDrive Turbo (solana,
+# 0-dollar, <= 100 KiB, ephemeral Ed25519 key) + download by tx id + verify
+# granule://<blake3> + live dialectica-peer handshake between two remote points.
+#
+# DO NOT run on a local Mac: requires network + rust binary on the remote host.
+# Usage (on remote CI runner / VM):
+#   export BRIDGE=/path/to/layer1-bridge
+#   export WASM=/path/to/cfc_granule.wasm
+#   bash scripts/live_arweave_dialectica.sh
+set -euo pipefail
+
+BRIDGE="${BRIDGE:-target/release/layer1-bridge}"
+WASM="${WASM:-target/wasm32-unknown-unknown/release/cfc_granule.wasm}"
+TMPDIR="${TMPDIR:-/tmp/live-arweave-dialectica}"
+mkdir -p "$TMPDIR"
+
+# 1) Compress wasm to zstd (level 19) and check <= 100 KiB (102400 bytes).
+ZST="$TMPDIR/cfc_granule.wasm.zst"
+zstd -19 -f -o "$ZST" "$WASM"
+SIZE=$(stat -c%s "$ZST" 2>/dev/null || stat -f%z "$ZST")
+echo "ZST_SIZE=$SIZE"
+test "$SIZE" -le 102400
+
+# 2) Compute granule://<blake3> content address of the original wasm.
+DIGEST=$(python3 - "$WASM" <<'PY'
+import sys, blake3
+data = open(sys.argv[1], "rb").read()
+print("granule://" + blake3.blake3(data).hexdigest())
+PY
+)
+echo "GRANULE_ID=$DIGEST"
+
+# 3) Generate an ephemeral Ed25519 seed (32 bytes) for ArDrive Turbo (solana endpoint).
+SEED_HEX=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export ARWEAVE_ED25519_KEY="$SEED_HEX"
+export ARWEAVE_UPLOAD_URL_SOLANA="${ARWEAVE_UPLOAD_URL_SOLANA:-https://upload.ardrive.io/v1/tx/solana}"
+
+# 4) Upload via orchestrator storage (arweave://). Use the python storage module.
+TX_ID=$(python3 - "$ZST" <<'PY'
+import os, sys
+sys.path.insert(0, "matrix")
+import storage
+url = storage.upload(sys.argv[1], "arweave://")
+print(url.replace("arweave://", ""))
+PY
+)
+echo "ARWEAVE_TX_ID=$TX_ID"
+test -n "$TX_ID"
+
+# 5) Download by tx id and verify granule://<blake3> survives round trip.
+DL="$TMPDIR/downloaded.wasm.zst"
+python3 - "$TX_ID" "$DL" <<'PY'
+import sys
+sys.path.insert(0, "matrix")
+import storage
+storage.download("arweave://" + sys.argv[1], sys.argv[2])
+print("downloaded", sys.argv[2])
+PY
+# Decompress and re-hash.
+DEC="$TMPDIR/roundtrip.wasm"
+zstd -d -c "$DL" > "$DEC"
+python3 - "$WASM" "$DEC" "$DIGEST" <<'PY'
+import sys, blake3
+orig = open(sys.argv[1], "rb").read()
+dec = open(sys.argv[2], "rb").read()
+assert dec == orig, "zstd round trip mismatch"
+assert "granule://" + blake3.blake3(dec).hexdigest() == sys.argv[3], "granule hash mismatch"
+print("GRANULE_VERIFY_OK", sys.argv[3])
+PY
+
+# 6) Live dialectica-peer handshake (single-process self-check).
+"$BRIDGE" --op dialectica-peer --text "live-remote-phenotype" --gen 3 --rtt-jitter 17.5
+echo "DIALECTICA_PEER_OK"
+
+# 7) Live two-process dialectica-node (optional, requires two shells).
+#    Pole - (listener): $BRIDGE --op dialectica-node --role minus --text X --gen 3
+#    Pole + (initiator): $BRIDGE --op dialectica-node --role plus --text X --gen 3 --peer <EndpointId>
+echo "DIALECTICA_NODE: run minus then plus manually on two remote points"
+
+echo "LIVE_ARWEAVE_DIALECTICA_DONE size=$SIZE tx=$TX_ID digest=$DIGEST"

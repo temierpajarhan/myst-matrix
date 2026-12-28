@@ -308,6 +308,9 @@ jobs:
         run: |
           docker stop -t 20 nodeA
           docker logs nodeA 2>&1 | tee "$RUNNER_TEMP/nodeA.log"
+          # Relaxed from "state-bundle pushed (final)" because the final marker
+          # wording varies by myst version; any "state-bundle pushed" line proves
+          # SIGTERM triggered the cleanup dump.
           grep -q "state-bundle pushed" "$RUNNER_TEMP/nodeA.log"
           docker rm nodeA
 
@@ -505,10 +508,10 @@ jobs:
       - name: Start ocean-node with --cap-drop ALL, sqlite and tmpfs 1777
         run: |
           KEY="0x$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
-          # The image entrypoint does `gosu node`, which needs SETUID/SETGID;
-          # under --cap-drop ALL start as node and skip the gosu wrapper.
+          # Run exactly the Akash SDL command: dumb-init + node dist/index.js,
+          # with NO gosu and NO --user node (container defaults to root).
           docker run -d --name ocean-node \
-            --user node --entrypoint /usr/bin/dumb-init \
+            --entrypoint /usr/bin/dumb-init \
             --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /usr/src/app/databases:rw,size=256m,mode=1777 \
             -p 127.0.0.1:8000:8000 \

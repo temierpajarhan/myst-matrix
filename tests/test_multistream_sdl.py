@@ -146,6 +146,16 @@ class CryptoOnlySdlTest(unittest.TestCase):
         self.assertIn("/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases", ocean_block)
         self.assertIn("mode=0700,exec", text)
         self.assertIn("chmod 1777 /run/myst-tmpfs/ocean-db", text)
+        # Explicit separation: myst-mutator tmpfs carries exec; ocean-db is 1777.
+        myst_tmpfs_line = [ln for ln in text.splitlines()
+                           if "mount -t tmpfs" in ln][0]
+        self.assertIn("mode=0700,exec", myst_tmpfs_line)
+        self.assertNotIn("mode=1777", myst_tmpfs_line)
+        ocean_chmod_line = [ln for ln in text.splitlines()
+                            if "chmod 1777 /run/myst-tmpfs/ocean-db" in ln][0]
+        self.assertIn("chmod 1777", ocean_chmod_line)
+        # tmpfs root itself is 0700 (no world access), ocean-db is the only 1777 dir.
+        self.assertIn("chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork", text)
         self.assertIn("/opt/ocean.env", text)
         self.assertIn("PRIVATE_KEY=${ocean_private_key}", text)
         self.assertIn("DB_TYPE=sqlite", text)

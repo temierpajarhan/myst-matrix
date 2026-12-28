@@ -147,9 +147,16 @@ jobs:
         run: |
           ./target/release/layer1-bridge --op dialectica --text "phenotype-bytes-for-dialectica" --gen 7
 
-      - name: layer1-bridge --op dialectica-peer (two-pole handshake, Casimir Gap stale rejection)
+      - name: layer1-bridge --op dialectica-peer (Pole + / Pole -, CoeffectBudget, bwd_feedback, granule://, Casimir Gap stale gen rejection)
         run: |
           ./target/release/layer1-bridge --op dialectica-peer --text "peer-phenotype" --gen 3 --rtt-jitter 17.5
+          # Verifies: graded coeffect budget within limits, granule content address,
+          # reversible distill roundtrip, bwd_feedback non-idempotence, stale gen
+          # rejected by Casimir Gap (verify_graded with gen-1 must fail).
+
+      - name: layer1-bridge --op dialectica-node (two OS processes, iroh, bwd_feedback, stale gen rejection)
+        run: |
+          python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3
 
       - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
         run: |
@@ -231,3 +238,39 @@ jobs:
             portable `cfc_granule.wasm` and the precompiled `cfc_granule.cwasm`
             (rebuilt in RAM on another CPU from the wasm).
           files: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz
+
+  publish-layer1-bin:
+    name: Publish public layer1-bin image (token-free)
+    runs-on: ubuntu-latest
+    needs: layert1
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download layer1 release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: layer1-release-linux-amd64
+          path: ${{ runner.temp }}/layer1-bin
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push public layer1-bin image
+        run: |
+          mkdir -p "$RUNNER_TEMP/ctx"
+          tar -xzf "$RUNNER_TEMP/layer1-bin/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/ctx"
+          ls -l "$RUNNER_TEMP/ctx"
+          cat > "$RUNNER_TEMP/ctx/Dockerfile" <<'EOF'
+          FROM scratch
+          COPY layer1-bridge /layer1-bridge
+          COPY cfc_granule.cwasm /cfc_granule.cwasm
+          COPY cfc_granule.wasm /cfc_granule.wasm
+          EOF
+          docker build -t ghcr.io/${{ github.repository_owner }}/layer1-bin:latest "$RUNNER_TEMP/ctx"
+          docker push ghcr.io/${{ github.repository_owner }}/layer1-bin:latest
+          echo "Published ghcr.io/${{ github.repository_owner }}/layer1-bin:latest (public)"
