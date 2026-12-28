@@ -135,8 +135,20 @@ impl GranuleSession {
         Ok(buf)
     }
 
-    /// Restore a snapshot into a freshly instantiated granule.
+    /// Restore a snapshot into a freshly instantiated granule. The guest may
+    /// have grown its linear memory during the run, so the new instance grows
+    /// to the snapshot size before the write.
     pub fn restore_state(&mut self, state: &[u8]) -> Result<()> {
+        let current = self.memory.data_size(&self.store);
+        if state.len() > current {
+            let want_pages = (state.len() as u64).div_ceil(65536);
+            let have_pages = self.memory.size(&self.store);
+            if want_pages > have_pages {
+                self.memory
+                    .grow(&mut self.store, want_pages - have_pages)
+                    .map_err(|err| anyhow!("grow memory to {want_pages} pages: {err}"))?;
+            }
+        }
         self.memory
             .write(&mut self.store, 0, state)
             .map_err(|err| anyhow!("write memory: {err}"))
