@@ -12,6 +12,8 @@ RUN apk add --no-cache \
       openssl \
       ca-certificates \
       curl \
+      gcompat \
+      libgcc \
  && (pip3 install --no-cache-dir --break-system-packages google-genai boto3 \
      || pip3 install --no-cache-dir google-genai boto3)
 

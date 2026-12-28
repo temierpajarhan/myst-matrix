@@ -106,6 +106,7 @@ runcmd:
     --env-file /opt/ocean.env
     --mount type=bind,source=/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases
     ${ocean_image}
+    node --import ./dist/telemetry/otel.js --max-old-space-size=28784 --trace-warnings --experimental-specifier-resolution=node dist/index.js
   - >-
     docker run -d --name urnetwork --restart unless-stopped
     --network host

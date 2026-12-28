@@ -511,7 +511,8 @@ jobs:
             -e PAYMENT_NETWORK=base \
             -e PAYMENT_WALLET="$BENEFICIARY" \
             -e INDEXER_NETWORKS='' \
-            "oceanprotocol/ocean-node:$OCEAN_TAG"
+            "oceanprotocol/ocean-node:$OCEAN_TAG" \
+            node --import ./dist/telemetry/otel.js --max-old-space-size=28784 --trace-warnings --experimental-specifier-resolution=node dist/index.js
 
       - name: Wait for live HTTP API :8000 and match probe.ocean_health()
         run: |
