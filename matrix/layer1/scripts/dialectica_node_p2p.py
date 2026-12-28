@@ -72,12 +72,12 @@ def main():
     try:
         ready = minus.next_event(60)
         assert ready.get("event") == "ready" and ready.get("role") == "minus"
-        endpoint_id = ready["endpoint_id"]
-        print(f"MINUS_ENDPOINT={endpoint_id}", flush=True)
+        endpoint_addr = ready.get("endpoint_addr") or ready["endpoint_id"]
+        print(f"MINUS_ENDPOINT={endpoint_addr}", flush=True)
 
         plus = Node("plus", [bridge, "--op", "dialectica-node", "--role", "plus",
                              "--text", args.text, "--gen", str(args.gen),
-                             "--peer", endpoint_id])
+                             "--peer", endpoint_addr])
         plus.wait_exit(120)
         minus.wait_exit(120)
 

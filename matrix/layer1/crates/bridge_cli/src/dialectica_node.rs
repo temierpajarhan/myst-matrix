@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use epoch_crypto::{reversible_distill, CoeffectBudget, RevocationRegistry, SlotAuthority};
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointId};
+use iroh::Endpoint;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -54,15 +54,15 @@ async fn run_async(args: &[String]) -> Result<()> {
     if role == "minus" {
         run_minus(&endpoint, &bytes, gen, key).await
     } else {
-        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointId> is required for plus"))?;
-        let peer: EndpointId = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
+        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointAddr> is required for plus"))?;
+        let peer: iroh::EndpointAddr = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
         run_plus(&endpoint, &bytes, gen, key, peer).await
     }
 }
 
 async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
-    let endpoint_id = endpoint.id();
-    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint_id.to_string(), "pid": std::process::id()}));
+    let endpoint_addr = endpoint.addr();
+    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "endpoint_addr": endpoint_addr.to_string(), "pid": std::process::id()}));
 
     // Accept one connection.
     let incoming = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -125,7 +125,7 @@ async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> R
     Ok(())
 }
 
-async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: EndpointId) -> Result<()> {
+async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointAddr) -> Result<()> {
     // Distill phenotype.
     let distilled = reversible_distill::poly_distill(bytes, key);
     let granule = cfc_granule::runner::granule_id(bytes);
