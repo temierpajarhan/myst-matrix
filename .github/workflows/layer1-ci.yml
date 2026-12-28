@@ -167,12 +167,12 @@ jobs:
           assert len(out) <= 100 * 1024, f"zst too big: {len(out)}"
           # granule:// content address must survive the round trip.
           import blake3
-          digest = "granule://" + blake3.hash(data).hexdigest()
+          digest = "granule://" + blake3.blake3(data).hexdigest()
           print("wasm bytes", len(data), "zst bytes", len(out), "digest", digest)
           # Decompress and re-hash to prove integrity.
           dec = subprocess.run(["zstd", "-d", "-c", zst], capture_output=True, check=True).stdout
           assert dec == data, "zstd round trip mismatch"
-          assert "granule://" + blake3.hash(dec).hexdigest() == digest
+          assert "granule://" + blake3.blake3(dec).hexdigest() == digest
           print("ARWEAVE_PACK_OK", len(out), "bytes <= 100KiB, granule:// verified")
           PY
 
