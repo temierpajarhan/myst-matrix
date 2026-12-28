@@ -158,7 +158,9 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
-          LAYER1_ASSET="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
+          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
           echo "layer1 release asset: $LAYER1_ASSET"
           docker run -d --name nodeA --network e2e-net \
             --tmpfs /var/lib/mysterium-node:rw,exec,size=256m \
@@ -176,6 +178,7 @@ jobs:
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
+            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -326,7 +329,9 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
-          LAYER1_ASSET="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
+          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
           printf '%s' "$STATE_KEY" > "$RUNNER_TEMP/state_key.txt"
           chmod 600 "$RUNNER_TEMP/state_key.txt"
           docker run -d --name nodeB --network e2e-net \
@@ -344,6 +349,7 @@ jobs:
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
+            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
