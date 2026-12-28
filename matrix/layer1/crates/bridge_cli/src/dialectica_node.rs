@@ -17,6 +17,7 @@ use iroh::endpoint::presets;
 use iroh::Endpoint;
 use iroh_gossip::GossipReceiver;
 use serde_json::json;
+use tokio_stream::StreamExt;
 use swarm_gossip::{net, topic_for_slot};
 
 use crate::{arg, arg_u64};
