@@ -31,7 +31,7 @@ jobs:
       - name: Install Rust (stable, >= 1.91 for iroh 1.7)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-wasip1,wasm32-unknown-unknown
+          targets: wasm32-wasip1,wasm32-unknown-unknown,x86_64-unknown-linux-musl
           components: rustfmt
 
       - name: Show toolchain
@@ -55,6 +55,12 @@ jobs:
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune -af || true
           df -h /
+
+      - name: Install musl toolchain (static worker bridge)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools nasm cmake
+          musl-gcc --version | head -1
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -97,6 +103,22 @@ jobs:
           cp target/release/cfc_granule.cwasm "$RUNNER_TEMP/cfc_granule.cwasm"
           sha256sum target/release/cfc_granule.cwasm
 
+      - name: Build static musl bridge for Alpine/musl workers
+        run: |
+          cargo build --release -p bridge_cli --target x86_64-unknown-linux-musl
+          MUSL="target/x86_64-unknown-linux-musl/release/layer1-bridge"
+          test -x "$MUSL"
+          file "$MUSL" || true
+          ldd "$MUSL" 2>&1 || true
+          "$MUSL" --op swarm-tick \
+            --input '{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":3600}' \
+            --node-id node-01 \
+            --state-file "$RUNNER_TEMP/musl_state.bin" \
+            --cwasm target/release/cfc_granule.cwasm \
+            --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm
+          test -s "$RUNNER_TEMP/musl_state.bin"
+          sha256sum "$MUSL"
+
       # Tests reuse the release profile already built above, so the runner
       # keeps one target dir instead of a second debug copy.
       - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
@@ -134,8 +156,8 @@ jobs:
       - name: Package the prebuilt layer1 release bundle (no compiler on the worker)
         run: |
           BUNDLE="$RUNNER_TEMP/layer1-release-linux-amd64.tar.gz"
-          cp "$RUNNER_TEMP/cfc_granule.wasm" target/release/cfc_granule.wasm
-          tar -C target/release -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm cfc_granule.wasm
+          cp target/x86_64-unknown-linux-musl/release/layer1-bridge "$RUNNER_TEMP/layer1-bridge"
+          tar -C "$RUNNER_TEMP" -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm cfc_granule.wasm
           tar -tzf "$BUNDLE"
           ls -l "$BUNDLE"
           sha256sum "$BUNDLE"

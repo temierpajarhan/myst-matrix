@@ -231,6 +231,7 @@ jobs:
             echo "no holonomy-outbox.jsonl in nodeA"
             docker logs nodeA 2>&1 | tail -80
             docker exec nodeA sh -c 'ls -la /var/lib/mysterium-node /var/lib/mysterium-node/layer1 2>&1' || true
+            docker exec nodeA sh -c 'tail -30 /var/lib/mysterium-node/layer1-bridge.log 2>&1; tail -5 /var/lib/mysterium-node/layer1-ticks.jsonl 2>&1' || true
             exit 1
           fi
           docker exec -i nodeA sh -c 'ls -l /var/lib/mysterium-node/layer1 /var/lib/mysterium-node/ocean-db 2>&1'
