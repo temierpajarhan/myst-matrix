@@ -271,7 +271,7 @@ def main() -> int:
               "outbox holds the gen 2 wire envelope", len(lines))
 
     # A replay of the retired gen is refused by the Casimir Gap (non-zero exit).
-    stale_input = dict(GOOD, gen=1)
+    stale_input = dict(GOOD, gen=1, pcd_digest="00" * 32)
     proc = subprocess.run(
         [bridge, "--op", "swarm-tick", "--node-id", "node-07",
          "--input", json.dumps(stale_input), "--cwasm", cwasm,
