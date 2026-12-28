@@ -9,6 +9,8 @@
 //! * `blind_grant` — `umbral-pre` threshold proxy re-encryption: capsule for
 //!   Alice re-encrypted by proxies for Bob, without the proxy reading data.
 
+pub mod reversible_distill;
+
 use std::collections::BTreeSet;
 
 use biscuit_auth::builder::AuthorizerBuilder;
@@ -157,6 +159,24 @@ impl RevocationRegistry {
     }
 }
 
+/// Resource budget for a graded coeffect (handoffs, ticks, bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoeffectBudget {
+    pub max_handoffs: u64,
+    pub max_ticks: u64,
+    pub max_bytes: u64,
+}
+
+impl Default for CoeffectBudget {
+    fn default() -> Self {
+        Self {
+            max_handoffs: 1_000,
+            max_ticks: 100_000,
+            max_bytes: 100_000_000,
+        }
+    }
+}
+
 /// Issues and verifies slot-scoped biscuit tokens. The root key stays here;
 /// verifiers only need the public key.
 #[derive(Clone)]
@@ -223,6 +243,11 @@ impl SlotAuthority {
         let grant = format!("grant(\"{node_id}\", {gen})");
         let slot_gen = format!("slot_gen({gen})");
         let exp = format!("expires({expires})");
+        let budget = CoeffectBudget::default();
+        let mh = format!("max_handoffs({})", budget.max_handoffs);
+        let mt = format!("max_ticks({})", budget.max_ticks);
+        let mb = format!("max_bytes({})", budget.max_bytes);
+        let epoch = format!("epoch_counter({gen})");
         let token = Biscuit::builder()
             .fact(grant.as_str())
             .map_err(denied)?
@@ -232,9 +257,93 @@ impl SlotAuthority {
             .map_err(denied)?
             .fact("capability(\"tick\")")
             .map_err(denied)?
+            .fact(mh.as_str())
+            .map_err(denied)?
+            .fact(mt.as_str())
+            .map_err(denied)?
+            .fact(mb.as_str())
+            .map_err(denied)?
+            .fact(epoch.as_str())
+            .map_err(denied)?
             .build(&self.root)
             .map_err(denied)?;
         token.to_vec().map_err(denied)
+    }
+
+    /// Issue a token with an explicit graded coeffect budget.
+    pub fn issue_graded(
+        &self,
+        node_id: &str,
+        gen: u64,
+        ttl_secs: u64,
+        now: u64,
+        budget: CoeffectBudget,
+    ) -> Result<Vec<u8>, Denied> {
+        let node_id = node_id.replace('"', "");
+        let expires = now.saturating_add(ttl_secs);
+        let grant = format!("grant(\"{node_id}\", {gen})");
+        let slot_gen = format!("slot_gen({gen})");
+        let exp = format!("expires({expires})");
+        let mh = format!("max_handoffs({})", budget.max_handoffs);
+        let mt = format!("max_ticks({})", budget.max_ticks);
+        let mb = format!("max_bytes({})", budget.max_bytes);
+        let epoch = format!("epoch_counter({gen})");
+        let token = Biscuit::builder()
+            .fact(grant.as_str())
+            .map_err(denied)?
+            .fact(slot_gen.as_str())
+            .map_err(denied)?
+            .fact(exp.as_str())
+            .map_err(denied)?
+            .fact("capability(\"tick\")")
+            .map_err(denied)?
+            .fact(mh.as_str())
+            .map_err(denied)?
+            .fact(mt.as_str())
+            .map_err(denied)?
+            .fact(mb.as_str())
+            .map_err(denied)?
+            .fact(epoch.as_str())
+            .map_err(denied)?
+            .build(&self.root)
+            .map_err(denied)?;
+        token.to_vec().map_err(denied)
+    }
+
+    /// Verify with graded coeffect budgets. `used_*` are the resources already
+    /// consumed in this epoch; exceeding any budget rejects the token.
+    pub fn verify_graded(
+        &self,
+        token_bytes: &[u8],
+        node_id: &str,
+        gen: u64,
+        now: u64,
+        revoked: &RevocationRegistry,
+        used_handoffs: u64,
+        used_ticks: u64,
+        used_bytes: u64,
+    ) -> Result<(), Denied> {
+        if revoked.is_revoked(gen) {
+            return Err(Denied(format!("slot {gen} is revoked")));
+        }
+        let token = Biscuit::from(token_bytes, self.public).map_err(denied)?;
+        let node_id = node_id.replace('"', "");
+        let code = format!(
+            "request_node(\"{node_id}\");\nrequest_gen({gen});\nnow({now});\n\
+             used_handoffs({used_handoffs});\nused_ticks({used_ticks});\nused_bytes({used_bytes});\n\
+             allow if grant($n, $g), request_node($n), request_gen($g);\n\
+             check if expires($e), now($t), $t <= $e;\n\
+             check if slot_gen($g), request_gen($g);\n\
+             check if max_handoffs($m), used_handoffs($u), $u <= $m;\n\
+             check if max_ticks($m), used_ticks($u), $u <= $m;\n\
+             check if max_bytes($m), used_bytes($u), $u <= $m;"
+        );
+        let mut authorizer = AuthorizerBuilder::new()
+            .code(&code)
+            .map_err(denied)?
+            .build(&token)
+            .map_err(denied)?;
+        authorizer.authorize().map(|_| ()).map_err(denied)
     }
 
     /// Offline attenuation: the holder narrows the token further. Cannot widen.

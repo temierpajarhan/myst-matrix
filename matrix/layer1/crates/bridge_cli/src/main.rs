@@ -252,6 +252,38 @@ fn op_granule_cwasm(args: &[String]) -> Result<serde_json::Value> {
     }))
 }
 
+fn op_dialectica(args: &[String]) -> Result<serde_json::Value> {
+    use epoch_crypto::reversible_distill;
+    let text = arg(args, "--text").unwrap_or_else(|| "phenotype".to_string());
+    let bytes = text.as_bytes().to_vec();
+    let gen = arg_u64(args, "--gen", 1);
+    let key = b"master-key-for-dialectica-tests";
+    let distilled = reversible_distill::poly_distill(&bytes, key);
+    let recovered = reversible_distill::poly_dedistill(&distilled, key);
+    let roundtrip_ok = recovered == bytes;
+    let pos = reversible_distill::poly_distill_polar(&bytes, key, reversible_distill::POLARITY_POS);
+    let neg = reversible_distill::poly_distill_polar(&bytes, key, reversible_distill::POLARITY_NEG);
+    let polarity_differs = pos != neg;
+    let (_d, feedback) = reversible_distill::fwd(&bytes, gen);
+    let mutated = reversible_distill::bwd_feedback(&bytes, &feedback, gen);
+    let non_idempotent = mutated != bytes;
+    // Content address of a (synthetic) granule payload.
+    let payload = bytes.clone();
+    let id = cfc_granule::runner::granule_id(&payload);
+    let verified = cfc_granule::runner::verify_granule_id(&payload, &id);
+    Ok(json!({
+        "ok": roundtrip_ok && polarity_differs && non_idempotent && verified,
+        "roundtrip_ok": roundtrip_ok,
+        "polarity_differs": polarity_differs,
+        "non_idempotent": non_idempotent,
+        "granule_id": id,
+        "granule_verified": verified,
+        "bytes": bytes.len(),
+        "feedback_bytes": feedback.len(),
+        "mutated_bytes": mutated.len(),
+    }))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let op = arg(&args, "--op").unwrap_or_else(|| "all".to_string());
@@ -263,6 +295,7 @@ fn main() -> Result<()> {
         "swarm-tick" | "swarm_tick" => op_swarm_tick(&args),
         "granule-cwasm" | "granule_cwasm" => op_granule_cwasm(&args),
         "mitosis" => op_mitosis(&args),
+        "dialectica" => op_dialectica(&args),
         "force-mutate" | "force_mutate" => op_force_mutate(&args),
         "swarm-node" | "swarm_node" => {
             swarm_node::run(&args)?;

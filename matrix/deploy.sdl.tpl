@@ -26,6 +26,16 @@ services:
       - "PAYMENT_WALLET={{BENEFICIARY}}"
       - "NODE_ID={{NODE_ID}}"
       - "CAPSULE_BUS={{CAPSULE_BUS}}"
+    command:
+      - "/usr/bin/dumb-init"
+    args:
+      - "node"
+      - "--import"
+      - "./dist/telemetry/otel.js"
+      - "--max-old-space-size=28784"
+      - "--trace-warnings"
+      - "--experimental-specifier-resolution=node"
+      - "dist/index.js"
     expose:
       - port: 8000
         as: 8000

@@ -12,6 +12,16 @@ use crate::{Decision, DECISION_OFFSET, INPUT_FLOATS, INPUT_OFFSET, STATE_OFFSET}
 pub const GRANULE_EXPORT: &str = "layer1_granule_decide";
 pub const GRANULE_TICK_EXPORT: &str = "layer1_granule_tick";
 
+/// Content address of a compiled granule / wasm payload (Unison-style).
+pub fn granule_id(bytes: &[u8]) -> String {
+    format!("granule://{}", hex::encode(blake3::hash(bytes).as_bytes()))
+}
+
+/// Verify that a payload matches an expected content address.
+pub fn verify_granule_id(bytes: &[u8], expected: &str) -> bool {
+    granule_id(bytes) == expected
+}
+
 /// Compiler plane engine: fast codegen, no GPU, no threads required.
 pub fn engine() -> Result<Engine> {
     let mut config = wasmtime::Config::new();

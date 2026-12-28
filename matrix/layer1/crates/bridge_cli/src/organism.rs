@@ -110,6 +110,8 @@ pub struct FeedVector {
 #[derive(Debug, Clone)]
 pub struct FeedEncoder {
     qf: QFhrr4,
+    /// Soft stochastic timing reservoir input: real RTT jitter (ms spread).
+    pub rtt_jitter_ms: f32,
 }
 
 impl Default for FeedEncoder {
@@ -122,14 +124,24 @@ impl FeedEncoder {
     pub fn new() -> Self {
         Self {
             qf: QFhrr4::new(256),
+            rtt_jitter_ms: 0.0,
+        }
+    }
+
+    pub fn with_rtt_jitter(jitter_ms: f32) -> Self {
+        Self {
+            qf: QFhrr4::new(256),
+            rtt_jitter_ms: if jitter_ms.is_finite() { jitter_ms.max(0.0) } else { 0.0 },
         }
     }
 
     pub fn encode(&self, metrics: &FeedMetrics) -> FeedVector {
         let v = metrics.project();
+        // RTT jitter feeds the soft stochastic reservoir of the oscillator.
+        let jitter = self.rtt_jitter_ms;
         let seed = format!(
-            "feed:q{}:nat{}:ocean{}:rtt{}:loss{}:ttl{}",
-            v[0], v[1], v[2], v[3], v[4], v[5]
+            "feed:q{}:nat{}:ocean{}:rtt{}:loss{}:ttl{}:jitter{}",
+            v[0], v[1], v[2], v[3], v[4], v[5], jitter as i64
         );
         FeedVector {
             phases: self.qf.from_seed(&seed),

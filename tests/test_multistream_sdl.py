@@ -144,6 +144,7 @@ class CryptoOnlySdlTest(unittest.TestCase):
         self.assertIn("--user node --entrypoint /usr/bin/dumb-init", ocean_block)
         self.assertNotIn("-p ", ocean_block)
         self.assertIn("/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases", ocean_block)
+        self.assertIn("mode=0700,exec", text)
         self.assertIn("/opt/ocean.env", text)
         self.assertIn("PRIVATE_KEY=${ocean_private_key}", text)
         self.assertIn("DB_TYPE=sqlite", text)

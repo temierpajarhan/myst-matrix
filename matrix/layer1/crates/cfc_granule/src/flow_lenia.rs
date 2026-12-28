@@ -176,6 +176,8 @@ pub struct DgmBranch {
     pub score: f32,
     /// Trajectory novelty that opened the branch.
     pub novelty: f32,
+    /// Content address of the granule/strategy serialized branch (`granule://<blake3>`).
+    pub granule_id: Option<String>,
 }
 
 /// Archive of novel-but-stable branches.
@@ -206,6 +208,7 @@ impl DgmArchive {
                 tau: 10.0,
                 score: 0.90,
                 novelty: 0.0,
+                granule_id: None,
             }],
             active: 0,
         }
@@ -217,6 +220,20 @@ impl DgmArchive {
 
     pub fn active(&self) -> &DgmBranch {
         &self.branches[self.active]
+    }
+
+    pub fn set_granule_id(&mut self, id: Option<String>) {
+        if let Some(branch) = self.branches.get_mut(self.active) {
+            branch.granule_id = id;
+        }
+    }
+
+    pub fn granule_id(&self) -> Option<&str> {
+        self.branches.get(self.active).and_then(|b| b.granule_id.as_deref())
+    }
+
+    pub fn verify_granule(&self, expected: &str) -> bool {
+        self.granule_id() == Some(expected)
     }
 
     pub fn len(&self) -> usize {
@@ -261,6 +278,7 @@ impl DgmArchive {
             tau: 12.0,
             score,
             novelty,
+            granule_id: None,
         });
         self.active = self.branches.len() - 1;
         Some(self.active)
