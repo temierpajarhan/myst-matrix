@@ -1,7 +1,10 @@
 //! Host runner for the granule: compile `.wasm`/`.wat` to `.cwasm`, run it,
 //! and save/restore linear memory so a live granule can move without CRIU.
+//!
+//! Wasmtime 50 reports its own error type, so every wasmtime call is mapped into
+//! `anyhow` with a readable label.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
 use crate::{Decision, DECISION_OFFSET, INPUT_FLOATS, INPUT_OFFSET, STATE_OFFSET};
@@ -14,19 +17,22 @@ pub fn engine() -> Result<Engine> {
     let mut config = wasmtime::Config::new();
     config.cranelift_opt_level(wasmtime::OptLevel::Speed);
     config.wasm_simd(true);
-    Engine::new(&config).context("wasmtime engine")
+    Engine::new(&config).map_err(|err| anyhow!("wasmtime engine: {err}"))
 }
 
 /// Compiler plane: `.wasm` or `.wat` -> compact serialized `.cwasm`.
 pub fn compile_to_cwasm(engine: &Engine, wasm_or_wat: &[u8]) -> Result<Vec<u8>> {
-    let serialized = engine.precompile_module(wasm_or_wat)?;
-    Ok(serialized.serialize().to_vec())
+    // Wasmtime 50 returns the serialized module directly.
+    engine
+        .precompile_module(wasm_or_wat)
+        .map_err(|err| anyhow!("precompile module: {err}"))
 }
 
 /// Data plane: load a `.cwasm` produced by the same wasmtime version.
 pub fn load_cwasm(engine: &Engine, cwasm: &[u8]) -> Result<Module> {
     // SAFETY: the caller passes bytes from `compile_to_cwasm` of this build.
-    unsafe { Module::deserialize(engine, cwasm) }.context("deserialize cwasm")
+    unsafe { Module::deserialize(engine, cwasm) }
+        .map_err(|err| anyhow!("deserialize cwasm: {err}"))
 }
 
 /// A running granule with its own linear memory.
@@ -40,13 +46,16 @@ pub struct GranuleSession {
 impl GranuleSession {
     pub fn instantiate(engine: &Engine, module: &Module) -> Result<Self> {
         let mut store = Store::new(engine, ());
-        let instance = Instance::new(&mut store, module, &[]).context("instantiate")?;
+        let instance =
+            Instance::new(&mut store, module, &[]).map_err(|err| anyhow!("instantiate: {err}"))?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("granule must export memory")?;
         let decide = instance
             .get_typed_func::<(), i32>(&mut store, GRANULE_EXPORT)
-            .with_context(|| format!("granule must export {GRANULE_EXPORT}"))?;
+            .map_err(|err| {
+                anyhow!("granule must export {GRANULE_EXPORT} as () -> i32: {err}")
+            })?;
         Ok(Self {
             store,
             memory,
@@ -56,7 +65,7 @@ impl GranuleSession {
     }
 
     pub fn from_wasm(engine: &Engine, wasm_or_wat: &[u8]) -> Result<Self> {
-        let module = Module::new(engine, wasm_or_wat).context("compile wasm")?;
+        let module = Module::new(engine, wasm_or_wat).map_err(|err| anyhow!("compile wasm: {err}"))?;
         Self::instantiate(engine, &module)
     }
 
@@ -69,17 +78,18 @@ impl GranuleSession {
         }
         self.memory
             .write(&mut self.store, INPUT_OFFSET, &bytes)
-            .context("write inputs")?;
-        let mut dt = [0u8; 4];
-        dt.copy_from_slice(&dt_s.to_le_bytes());
+            .map_err(|err| anyhow!("write inputs: {err}"))?;
         self.memory
-            .write(&mut self.store, STATE_OFFSET + 4, &dt)
-            .context("write dt")?;
-        let raw = self.decide.call(&mut self.store, ())?;
+            .write(&mut self.store, STATE_OFFSET + 4, &dt_s.to_le_bytes())
+            .map_err(|err| anyhow!("write dt: {err}"))?;
+        let raw = self
+            .decide
+            .call(&mut self.store, ())
+            .map_err(|err| anyhow!("call {GRANULE_EXPORT}: {err}"))?;
         let mut out = [0u8; 4];
         self.memory
             .read(&self.store, DECISION_OFFSET, &mut out)
-            .context("read decision")?;
+            .map_err(|err| anyhow!("read decision: {err}"))?;
         // Prefer the guest's memory value; fall back to its return value.
         let stored = i32::from_le_bytes(out);
         Ok(Decision::from_i32(if stored == raw { stored } else { raw }))
@@ -91,22 +101,19 @@ impl GranuleSession {
         let tick = self
             .instance
             .get_typed_func::<(), i32>(&mut self.store, GRANULE_TICK_EXPORT)
-            .with_context(|| format!("granule must export {GRANULE_TICK_EXPORT}"))?;
-        let mut dt = [0u8; 4];
-        dt.copy_from_slice(&dt_s.to_le_bytes());
+            .map_err(|err| anyhow!("granule must export {GRANULE_TICK_EXPORT}: {err}"))?;
         self.memory
-            .write(&mut self.store, STATE_OFFSET + 4, &dt)
-            .context("write dt")?;
-        let raw = tick.call(&mut self.store, ())?;
-        Ok(raw)
+            .write(&mut self.store, STATE_OFFSET + 4, &dt_s.to_le_bytes())
+            .map_err(|err| anyhow!("write dt: {err}"))?;
+        tick.call(&mut self.store, ())
+            .map_err(|err| anyhow!("call {GRANULE_TICK_EXPORT}: {err}"))
     }
 
     /// Write raw bytes into the guest's linear memory at `offset`.
     pub fn write_bytes(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.memory
             .write(&mut self.store, offset, bytes)
-            .with_context(|| format!("write {offset}"))?;
-        Ok(())
+            .map_err(|err| anyhow!("write {offset}: {err}"))
     }
 
     /// Read raw bytes from the guest's linear memory at `offset`.
@@ -114,7 +121,7 @@ impl GranuleSession {
         let mut buf = vec![0u8; len];
         self.memory
             .read(&self.store, offset, &mut buf)
-            .with_context(|| format!("read {offset}"))?;
+            .map_err(|err| anyhow!("read {offset}: {err}"))?;
         Ok(buf)
     }
 
@@ -124,7 +131,7 @@ impl GranuleSession {
         let mut buf = vec![0u8; size];
         self.memory
             .read(&self.store, 0, &mut buf)
-            .context("read memory")?;
+            .map_err(|err| anyhow!("read memory: {err}"))?;
         Ok(buf)
     }
 
@@ -132,8 +139,7 @@ impl GranuleSession {
     pub fn restore_state(&mut self, state: &[u8]) -> Result<()> {
         self.memory
             .write(&mut self.store, 0, state)
-            .context("write memory")?;
-        Ok(())
+            .map_err(|err| anyhow!("write memory: {err}"))
     }
 }
 
@@ -229,7 +235,9 @@ mod tests {
 
         // The WASM function really ran the substrate: cells at 96 changed,
         // the 128-byte chiral message at 224 is not empty.
-        let cells = reference.read_bytes(CELLS_OFFSET, crate::CELLS * 4).unwrap();
+        let cells = reference
+            .read_bytes(CELLS_OFFSET, crate::CELLS * 4)
+            .unwrap();
         let message = reference.read_bytes(MESSAGE_OFFSET, MESSAGE_BYTES).unwrap();
         assert!(!all_zero(&cells), "flow-Lenia cells at offset 96 are empty");
         assert!(!all_zero(&message), "chiral message at offset 224 is empty");
