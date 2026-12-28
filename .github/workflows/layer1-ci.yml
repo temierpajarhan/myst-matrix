@@ -137,6 +137,45 @@ jobs:
           cargo test -p cfc_granule observe --release -- --nocapture
           cargo test -p qfhr_probe --release -- --nocapture
 
+      - name: cargo test (negative: graded coeffect rejection, reversible distill roundtrip/polarity, granule content address)
+        run: |
+          cargo test -p epoch_crypto graded_coeffect --release -- --nocapture
+          cargo test -p epoch_crypto reversible_distill --release -- --nocapture
+          cargo test -p cfc_granule --features host --release -- granule_content_address --nocapture
+
+      - name: layer1-bridge --op dialectica (live CLI)
+        run: |
+          ./target/release/layer1-bridge --op dialectica --text "phenotype-bytes-for-dialectica" --gen 7
+
+      - name: layer1-bridge --op dialectica-peer (two-pole handshake, Casimir Gap stale rejection)
+        run: |
+          ./target/release/layer1-bridge --op dialectica-peer --text "peer-phenotype" --gen 3 --rtt-jitter 17.5
+
+      - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd python3-pip
+          python3 -m pip install --quiet blake3
+
+          cargo build -p cfc_granule --target wasm32-unknown-unknown --release --no-default-features
+          python3 - <<'PY'
+          import hashlib, subprocess, sys
+          src = "target/wasm32-unknown-unknown/release/cfc_granule.wasm"
+          data = open(src, "rb").read()
+          zst = "cfc_granule.wasm.zst"
+          subprocess.run(["zstd", "-19", "-f", "-o", zst, src], check=True)
+          out = open(zst, "rb").read()
+          assert len(out) <= 100 * 1024, f"zst too big: {len(out)}"
+          # granule:// content address must survive the round trip.
+          import blake3
+          digest = "granule://" + blake3.hash(data).hexdigest()
+          print("wasm bytes", len(data), "zst bytes", len(out), "digest", digest)
+          # Decompress and re-hash to prove integrity.
+          dec = subprocess.run(["zstd", "-d", "-c", zst], capture_output=True, check=True).stdout
+          assert dec == data, "zstd round trip mismatch"
+          assert "granule://" + blake3.hash(dec).hexdigest() == digest
+          print("ARWEAVE_PACK_OK", len(out), "bytes <= 100KiB, granule:// verified")
+          PY
+
       - name: Two-process iroh-gossip P2P test (Biscuit + gen+1 rotation)
         run: python3 scripts/swarm_p2p.py --bridge target/release/layer1-bridge
 

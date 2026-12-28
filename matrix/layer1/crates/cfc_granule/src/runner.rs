@@ -214,6 +214,16 @@ mod tests {
         (path, bytes)
     }
 
+    #[test]
+    fn granule_content_address_rejects_mismatched_hash() {
+        let payload = b"granule payload bytes";
+        let id = granule_id(payload);
+        assert!(verify_granule_id(payload, &id));
+        let tampered = b"tampered granule payload";
+        assert!(!verify_granule_id(tampered, &id));
+        assert!(id.starts_with("granule://"));
+    }
+
     /// Fill the ABI inputs, prediction error and epoch word.
     fn seed_abi(session: &mut GranuleSession) -> Result<()> {
         let mut inputs = Vec::with_capacity(INPUT_FLOATS * 4);

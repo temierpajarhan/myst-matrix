@@ -518,6 +518,34 @@ mod tests {
     }
 
     #[test]
+    fn graded_coeffect_rejects_exhausted_budget() {
+        let authority = SlotAuthority::new();
+        let budget = CoeffectBudget {
+            max_handoffs: 2,
+            max_ticks: 5,
+            max_bytes: 100,
+        };
+        let token = authority.issue_graded("node-01", 7, 600, 5, budget).unwrap();
+        let registry = RevocationRegistry::new();
+        // Within budget: ok.
+        assert!(authority
+            .verify_graded(&token, "node-01", 7, 6, &registry, 1, 2, 50)
+            .is_ok());
+        // Exceed handoffs.
+        assert!(authority
+            .verify_graded(&token, "node-01", 7, 6, &registry, 3, 2, 50)
+            .is_err());
+        // Exceed ticks.
+        assert!(authority
+            .verify_graded(&token, "node-01", 7, 6, &registry, 1, 10, 50)
+            .is_err());
+        // Exceed bytes.
+        assert!(authority
+            .verify_graded(&token, "node-01", 7, 6, &registry, 1, 2, 200)
+            .is_err());
+    }
+
+    #[test]
     fn biscuit_attenuation_narrows_and_revocation_blocks_gen_plus_one() {
         let authority = SlotAuthority::new();
         let token = authority.issue("node-01", 7, 600, 5).unwrap();

@@ -158,9 +158,7 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
-          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
-            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          LAYER1_ASSET="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
           echo "layer1 release asset: $LAYER1_ASSET"
           docker run -d --name nodeA --network e2e-net \
             --tmpfs /var/lib/mysterium-node:rw,exec,size=256m \
@@ -178,7 +176,6 @@ jobs:
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
-            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -329,9 +326,7 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
-          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
-            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          LAYER1_ASSET="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
           printf '%s' "$STATE_KEY" > "$RUNNER_TEMP/state_key.txt"
           chmod 600 "$RUNNER_TEMP/state_key.txt"
           docker run -d --name nodeB --network e2e-net \
@@ -349,7 +344,6 @@ jobs:
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
-            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -489,6 +483,18 @@ jobs:
             echo "oceanprotocol/ocean-node:$T manifest HTTP $CODE"
             test "$CODE" = "200"
           done
+
+      - name: Assert deploy.sdl.tpl ocean command matches this live launch (dumb-init, no gosu)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          text = open("matrix/deploy.sdl.tpl", encoding="utf-8").read()
+          ocean = text.split("\n  ocean:\n", 1)[1].split("\n  layer1:\n", 1)[0]
+          assert '"/usr/bin/dumb-init"' in ocean, "ocean command must be dumb-init"
+          assert '"node"' in ocean and '"dist/index.js"' in ocean, "ocean args must run node dist/index.js"
+          assert "gosu" not in ocean, "ocean must not use gosu"
+          print("deploy.sdl.tpl ocean command OK: dumb-init + node dist/index.js, no gosu")
+          PY
 
       - name: Start ocean-node with --cap-drop ALL, sqlite and tmpfs 1777
         run: |

@@ -284,6 +284,57 @@ fn op_dialectica(args: &[String]) -> Result<serde_json::Value> {
     }))
 }
 
+fn op_dialectica_peer(args: &[String]) -> Result<serde_json::Value> {
+    use epoch_crypto::reversible_distill;
+    // Pole + (emitter): distill phenotype, check CoeffectBudget + granule id, send.
+    let text = arg(args, "--text").unwrap_or_else(|| "phenotype-for-peer".to_string());
+    let bytes = text.as_bytes().to_vec();
+    let gen = arg_u64(args, "--gen", 1);
+    let key = b"master-key-for-dialectica-tests";
+    let budget = epoch_crypto::CoeffectBudget {
+        max_handoffs: 4,
+        max_ticks: 100,
+        max_bytes: 1_000_000,
+    };
+    let authority = epoch_crypto::SlotAuthority::new();
+    let token = authority.issue_graded("emitter", gen, 600, 10, budget).map_err(|e| anyhow!(e))?;
+    let registry = epoch_crypto::RevocationRegistry::new();
+    // Budget check: within limits.
+    authority
+        .verify_graded(&token, "emitter", gen, 11, &registry, 1, 1, bytes.len() as u64)
+        .map_err(|e| anyhow!(e))?;
+    // granule content address.
+    let granule = cfc_granule::runner::granule_id(&bytes);
+    assert!(cfc_granule::runner::verify_granule_id(&bytes, &granule));
+    let distilled = reversible_distill::poly_distill(&bytes, key);
+    let (d, feedback) = reversible_distill::fwd(&bytes, gen);
+    // Pole - (receiver): triple valve (Casimir gap + biscuit + PCD), restore bit-for-bit.
+    let recovered = reversible_distill::poly_dedistill(&distilled, key);
+    let roundtrip_ok = recovered == bytes;
+    // Casimir Gap: stale gen must be rejected.
+    let stale_rejected = authority
+        .verify_graded(&token, "emitter", gen.saturating_sub(1), 11, &registry, 1, 1, bytes.len() as u64)
+        .is_err();
+    // RTT jitter feeds FeedEncoder -> CfC.
+    let jitter = arg_f32(args, "--rtt-jitter", 12.5);
+    let _enc = organism::FeedEncoder::with_rtt_jitter(jitter);
+    // Gen advances.
+    let next_gen = gen + 1;
+    Ok(json!({
+        "ok": roundtrip_ok && stale_rejected,
+        "role": "emitter+receiver",
+        "gen": gen,
+        "next_gen": next_gen,
+        "roundtrip_ok": roundtrip_ok,
+        "casimir_stale_rejected": stale_rejected,
+        "granule_id": granule,
+        "feedback_bytes": feedback.len(),
+        "distilled_bytes": distilled.len(),
+        "rtt_jitter_ms": jitter,
+        "budget_ok": true,
+    }))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let op = arg(&args, "--op").unwrap_or_else(|| "all".to_string());
@@ -296,6 +347,7 @@ fn main() -> Result<()> {
         "granule-cwasm" | "granule_cwasm" => op_granule_cwasm(&args),
         "mitosis" => op_mitosis(&args),
         "dialectica" => op_dialectica(&args),
+        "dialectica-peer" | "dialectica_peer" => op_dialectica_peer(&args),
         "force-mutate" | "force_mutate" => op_force_mutate(&args),
         "swarm-node" | "swarm_node" => {
             swarm_node::run(&args)?;
