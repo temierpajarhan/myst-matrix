@@ -431,11 +431,21 @@ pub struct GranuleMemory<'a> {
     pub cwasm: &'a str,
     pub state_file: &'a str,
     pub ticks: usize,
+    /// Portable `cfc_granule.wasm`, used to rebuild a `.cwasm` of another CPU.
+    pub wasm: Option<&'a str>,
+}
+
+/// Directory that holds the lineage records of one `--state-file`.
+pub(crate) fn state_dir_of(state_file: &str) -> String {
+    std::path::Path::new(state_file)
+        .parent()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| ".".to_string())
 }
 
 /// Load the granule, restore its saved linear memory when there is one, run the
 /// requested number of `layer1_granule_tick` calls, then write the memory back.
-fn continue_granule(
+pub(crate) fn continue_granule(
     memory: &GranuleMemory<'_>,
     metrics: &FeedMetrics,
     gen: u64,
@@ -443,7 +453,41 @@ fn continue_granule(
     let code = std::fs::read(memory.cwasm)
         .with_context(|| format!("read cwasm {}", memory.cwasm))?;
     let engine = cfc_granule::runner::engine()?;
-    let module = cfc_granule::runner::load_cwasm(&engine, &code)?;
+    // A `.cwasm` is bound to one CPU and one wasmtime build. When it does not
+    // load (an amd64 bundle on an arm64 host), rebuild it in RAM from the
+    // portable wasm: nothing is written to disk and the tick still runs.
+    let (module, rebuilt_from) = match cfc_granule::runner::load_cwasm(&engine, &code) {
+        Ok(module) => (module, None),
+        Err(load_error) => {
+            let wasm_path = memory
+                .wasm
+                .map(str::to_string)
+                .or_else(|| {
+                    std::path::Path::new(memory.cwasm)
+                        .parent()
+                        .map(|dir| dir.join("cfc_granule.wasm"))
+                        .filter(|path| path.is_file())
+                        .map(|path| path.display().to_string())
+                })
+                .or_else(|| {
+                    std::env::var("CFC_GRANULE_WASM")
+                        .ok()
+                        .filter(|path| std::path::Path::new(path).is_file())
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{load_error}; no cfc_granule.wasm next to {} to rebuild the module",
+                        memory.cwasm
+                    )
+                })?;
+            let wasm = std::fs::read(&wasm_path)
+                .with_context(|| format!("read wasm {wasm_path}"))?;
+            let rebuilt = cfc_granule::runner::compile_to_cwasm(&engine, &wasm)
+                .with_context(|| format!("rebuild cwasm from {wasm_path}"))?;
+            let module = cfc_granule::runner::load_cwasm(&engine, &rebuilt)?;
+            (module, Some(wasm_path))
+        }
+    };
     let mut session = GranuleSession::instantiate(&engine, &module)?;
 
     let mut restored = false;
@@ -502,6 +546,8 @@ fn continue_granule(
         "decision_memory": stored_decision,
         "message_b64": base64_encode(&message),
         "message_bytes": message.len(),
+        "cwasm_rebuilt": rebuilt_from.is_some(),
+        "cwasm_source": rebuilt_from,
     }))
 }
 
@@ -515,7 +561,27 @@ pub fn swarm_tick(
 ) -> Result<Value> {
     let metrics = FeedMetrics::from_json(input)?;
     let claim = Claim::from_json(input);
+    let lineage_dir = granule.map(|memory| state_dir_of(memory.state_file));
+    let lineage = match lineage_dir.as_deref() {
+        Some(dir) => crate::lineage::read(dir, node_id),
+        None => None,
+    };
+    if let (Some(record), Some(claim)) = (lineage.as_ref(), claim.as_ref()) {
+        if claim.gen < record.gen {
+            return Err(anyhow!(
+                "INHIBITED: gen {} is closed by the Casimir Gap (current gen {})",
+                claim.gen,
+                record.gen
+            ));
+        }
+    }
     let mut organism = Organism::new(node_id);
+    if let Some(record) = &lineage {
+        organism.gen = record.gen.max(1);
+        if let Some(digest) = hex32(&record.pcd_digest) {
+            organism.committed = digest;
+        }
+    }
     let mut out = organism.tick(&metrics, claim, now)?;
     out["node_id"] = json!(node_id);
     // The public identifier of this organism state (no secret material).
@@ -546,6 +612,36 @@ pub fn swarm_tick(
             .with_context(|| format!("open dgm archive {path}"))?;
         writeln!(file, "{line}").with_context(|| format!("append dgm archive {path}"))?;
         out["dgm_archive"] = json!(path);
+    }
+    // The lineage record is the portable half of the organism: `gen`, the
+    // public digest and the DGM ledger, never the payment identity.
+    if let (Some(dir), Some(memory)) = (lineage_dir.as_deref(), granule) {
+        let gen = out["gen"].as_u64().unwrap_or(1);
+        let digest = out["committed"].as_str().unwrap_or("").to_string();
+        let mode = out["mode"].as_str().unwrap_or("").to_string();
+        let archive = dgm_archive.map(str::to_string).or_else(|| {
+            Some(
+                std::path::Path::new(dir)
+                    .join(format!("dgm-{node_id}.jsonl"))
+                    .display()
+                    .to_string(),
+            )
+        });
+        crate::lineage::note_tick(
+            dir,
+            node_id,
+            gen,
+            &digest,
+            &mode,
+            memory.ticks as u64,
+            now,
+            archive.as_deref(),
+            out["dgm"]["best_score"].as_f64(),
+        )?;
+        if mode == "HANDOFF" {
+            let retired = out["retired_gen"].as_u64().unwrap_or(gen.saturating_sub(1));
+            crate::lineage::inhibit(dir, node_id, &[retired], gen)?;
+        }
     }
     Ok(out)
 }

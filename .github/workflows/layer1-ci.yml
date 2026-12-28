@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -124,16 +124,19 @@ jobs:
           test -x target/release/layer1-bridge
           test -s target/release/cfc_granule.cwasm
 
-      - name: cfc_state.bin continuity + meta-capsule + MetaActor /pulse (409 on old gen)
+      - name: cfc_state.bin continuity + mitosis + force-mutate + Casimir Gap + wasm->cwasm rebuild
         run: |
           python3 scripts/meta_cycle.py \
             --bridge target/release/layer1-bridge \
-            --cwasm target/release/cfc_granule.cwasm
+            --cwasm target/release/cfc_granule.cwasm \
+            --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm
 
       - name: Package the prebuilt layer1 release bundle (no compiler on the worker)
         run: |
           BUNDLE="$RUNNER_TEMP/layer1-release-linux-amd64.tar.gz"
-          tar -C target/release -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm
+          cp "$RUNNER_TEMP/cfc_granule.wasm" target/release/cfc_granule.wasm
+          tar -C target/release -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm cfc_granule.wasm
+          tar -tzf "$BUNDLE"
           ls -l "$BUNDLE"
           sha256sum "$BUNDLE"
 
@@ -152,3 +155,18 @@ jobs:
           name: layer1-release-linux-amd64
           path: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz
           if-no-files-found: error
+
+      - name: Publish pre-release layer1-latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: layer1-latest
+          name: Layer 1 prebuilt artifacts (layer1-latest)
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          generate_release_notes: false
+          body: |
+            Rolling pre-release of the Layer 1 branch: `layer1-bridge` plus the
+            portable `cfc_granule.wasm` and the precompiled `cfc_granule.cwasm`
+            (rebuilt in RAM on another CPU from the wasm).
+          files: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz

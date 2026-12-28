@@ -51,6 +51,28 @@ def password(purpose: str) -> str:
     return hmac.new(state_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
+def ocean_key() -> str:
+    """OCEAN_PRIVATE_KEY = 0x + HMAC-SHA256(STATE_KEY, "ocean:<NODE_ID>").
+
+    A deterministic self-custody wallet for ocean-node, derived in RAM only.
+    An explicit OCEAN_PRIVATE_KEY in the environment wins.
+    """
+    explicit = os.environ.get("OCEAN_PRIVATE_KEY", "").strip()
+    if explicit:
+        return explicit if explicit.startswith("0x") else "0x" + explicit
+    msg = f"ocean:{node_id()}".encode("utf-8")
+    return "0x" + hmac.new(state_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def arweave_key() -> str:
+    """Ed25519 seed (32 bytes hex) for arweave:// ANS-104 from STATE_KEY."""
+    explicit = os.environ.get("ARWEAVE_ED25519_KEY", "").strip()
+    if explicit:
+        return explicit
+    msg = f"arweave:{node_id()}".encode("utf-8")
+    return hmac.new(state_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
 def _toml_escape(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
@@ -185,6 +207,10 @@ def main() -> int:
         if len(sys.argv) < 3:
             raise SystemExit("usage: nodecfg.py password keystore|tequilapi")
         print(password(sys.argv[2]))
+    elif cmd == "ocean-key":
+        print(ocean_key())
+    elif cmd == "arweave-key":
+        print(arweave_key())
     elif cmd == "write-config":
         if len(sys.argv) < 3:
             raise SystemExit("usage: nodecfg.py write-config <path>")

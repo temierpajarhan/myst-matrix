@@ -325,12 +325,13 @@ class AkashConsoleTests(unittest.TestCase):
         self.assertEqual(set(payload["data"].keys()), {"sdl", "name", "secretEnv"})
         self.assertNotIn("deposit", json.dumps(payload))
         self.assertEqual(payload["data"]["secretEnv"],
-                         ["MYST_SDK_TOKEN", "STATE_KEY", "UR_JWT_B64", "UR_AUTH_CODE",
-                          "BITPING_PASSWORD"])
+                         ["STATE_KEY", "OCEAN_PRIVATE_KEY", "ARWEAVE_ED25519_KEY"])
         sdl = payload["data"]["sdl"]
-        self.assertIn('image: "ghcr.io/test-owner/myst-sdk-client:1.43.8-matrix"', sdl)
-        self.assertIn('"MYST_SDK_TOKEN=' + cfg.sdk_token + '"', sdl)
-        self.assertIn('"STATE_KEY=' + cfg.state_key + '"', sdl)
+        self.assertIn('image: "oceanprotocol/ocean-node:6.2.0"', sdl)
+        self.assertIn('"PRIVATE_KEY=' + cfg.ocean_key("node-01") + '"', sdl)
+        self.assertIn('"CAPSULE_BUS=iroh-gossip,nostr://,arweave://,skale://CommitAnchor"', sdl)
+        self.assertNotIn("MYST_SDK_TOKEN", sdl)
+        self.assertNotIn("NET_ADMIN", sdl)
         self.assertNotIn("{{", sdl)
 
         bids = self.reqs("GET", "/v1/bids")

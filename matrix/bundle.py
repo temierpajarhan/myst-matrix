@@ -23,6 +23,12 @@ TMPFS_DIR = os.environ.get("TMPFS_DIR", "/var/lib/mysterium-node")
 # after a migration A -> B.
 LAYER1_STATE_DIR = os.environ.get("LAYER1_STATE_DIR", "").strip()
 LAYER1_BUNDLE_SUBDIR = ".layer1-state"
+# Portable bridge + granule wasm travel with the single state file, so a
+# migrated slot keeps its Holonomy even when the worker image is older.
+LAYER1_ARTIFACTS = (
+    (os.environ.get("LAYER1_BIN_SRC", "/opt/layer1/layer1-bridge"), "layer1-bridge", 0o755),
+    (os.environ.get("LAYER1_WASM_SRC", "/opt/layer1/cfc_granule.wasm"), "cfc_granule.wasm", 0o644),
+)
 
 EXCLUDES = [
     "./logs",
@@ -72,31 +78,46 @@ def _layer1_state_names(src_dir: str) -> list:
 
 
 def _stash_layer1_state() -> None:
-    """Copy the granule memory into the bundle tree before packing."""
+    """Copy the granule memory + bridge artifacts into the bundle tree."""
     if not LAYER1_STATE_DIR:
         return
     names = _layer1_state_names(LAYER1_STATE_DIR)
-    if not names:
-        return
     dest = os.path.join(TMPFS_DIR, LAYER1_BUNDLE_SUBDIR)
     os.makedirs(dest, exist_ok=True)
+    count = 0
     for name in names:
         shutil.copyfile(os.path.join(LAYER1_STATE_DIR, name), os.path.join(dest, name))
-    print(f"layer1 state stashed: {len(names)} file(s)", file=sys.stderr)
+        count += 1
+    for source, target, _mode in LAYER1_ARTIFACTS:
+        if source and os.path.isfile(source):
+            shutil.copyfile(source, os.path.join(dest, target))
+            count += 1
+    if count:
+        print(f"layer1 state stashed: {count} file(s)", file=sys.stderr)
 
 
 def _restore_layer1_state() -> None:
-    """Copy the granule memory out of the bundle tree after unpacking."""
+    """Copy the granule memory + bridge artifacts out of the bundle tree."""
     if not LAYER1_STATE_DIR:
         return
     src = os.path.join(TMPFS_DIR, LAYER1_BUNDLE_SUBDIR)
-    names = _layer1_state_names(src)
-    if not names:
+    if not os.path.isdir(src):
         return
+    names = _layer1_state_names(src)
     os.makedirs(LAYER1_STATE_DIR, exist_ok=True)
+    count = 0
     for name in names:
         shutil.copyfile(os.path.join(src, name), os.path.join(LAYER1_STATE_DIR, name))
-    print(f"layer1 state restored: {len(names)} file(s)", file=sys.stderr)
+        count += 1
+    for _source, target, mode in LAYER1_ARTIFACTS:
+        bundled = os.path.join(src, target)
+        if os.path.isfile(bundled):
+            dest = os.path.join(LAYER1_STATE_DIR, target)
+            shutil.copyfile(bundled, dest)
+            os.chmod(dest, mode)
+            count += 1
+    if count:
+        print(f"layer1 state restored: {count} file(s)", file=sys.stderr)
 
 
 def pull() -> int:

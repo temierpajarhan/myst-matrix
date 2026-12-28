@@ -25,6 +25,7 @@ NATS_HOST = os.environ.get("NATS_HOST", "broker.mysterium.network")
 NATS_PORT = int(os.environ.get("NATS_PORT", "4222"))
 RPC_PROXY = os.environ.get("RPC_PROXY", "").strip()
 RPC_PROXY_CA_CERT = os.environ.get("RPC_PROXY_CA_CERT", "").strip()
+OCEAN_HEALTH_URL = os.environ.get("OCEAN_HEALTH_URL", "http://127.0.0.1:8000").strip()
 TIMEOUT = float(os.environ.get("PROBE_TIMEOUT", "10"))
 
 
@@ -129,6 +130,21 @@ def rpc_chain_id(url: str):
     return None
 
 
+def ocean_health(base: str = OCEAN_HEALTH_URL) -> bool:
+    """Real ocean-node health probe on the local HTTP API (port 8000)."""
+    base = (base or "").strip().rstrip("/")
+    if not base:
+        return False
+    for path in ("/health", "/api/services/health", "/"):
+        try:
+            with urllib.request.urlopen(base + path, timeout=TIMEOUT) as resp:
+                if 200 <= resp.status < 400:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def main() -> int:
     info = ip_info()
     udp_ok = stun_binding(STUN_SERVER, STUN_PORT)
@@ -138,6 +154,7 @@ def main() -> int:
     if RPC_PROXY:
         rpc_detail = rpc_chain_id(RPC_PROXY)
         rpc_ok = rpc_detail is not None
+    ocean_ok = ocean_health()
     result = {
         "ip": info,
         "udp_ok": udp_ok,
@@ -147,6 +164,8 @@ def main() -> int:
         "rpc_ok": rpc_ok,
         "rpc_chain_id": rpc_detail,
         "rpc_proxy": RPC_PROXY,
+        "ocean_ok": ocean_ok,
+        "ocean_health_url": OCEAN_HEALTH_URL,
         "ts": datetime.datetime.utcnow().isoformat() + "Z",
         "pass": bool(udp_ok and nats_ok and rpc_ok),
     }

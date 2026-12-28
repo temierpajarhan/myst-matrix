@@ -88,6 +88,26 @@ variable "bitping_password" {
   sensitive = true
   default   = ""
 }
+variable "ocean_image" {
+  default = "oceanprotocol/ocean-node:6.2.0"
+}
+variable "ocean_private_key" {
+  type      = string
+  sensitive = true
+  default   = ""
+}
+variable "allowed_admins" {
+  default = "[\"0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5\"]"
+}
+variable "rpcs" {
+  default = "{}"
+}
+variable "capsule_bus" {
+  default = "iroh-gossip,nostr://,arweave://,skale://CommitAnchor"
+}
+variable "p2p_announce_addresses" {
+  default = "[]"
+}
 variable "admin_cidr" {
   description = "Source CIDR allowed to reach SSH (encrypted management only). Restrict to your IP."
   default     = "0.0.0.0/0"
@@ -145,6 +165,12 @@ resource "oci_core_instance" "myst_node" {
       bitping_image     = var.bitping_image
       bitping_email     = var.bitping_email
       bitping_password  = var.bitping_password
+      ocean_image       = var.ocean_image
+      ocean_private_key = var.ocean_private_key
+      allowed_admins    = var.allowed_admins
+      rpcs              = var.rpcs
+      capsule_bus       = var.capsule_bus
+      p2p_announce_addresses = var.p2p_announce_addresses
     }))
   }
 }
@@ -177,6 +203,24 @@ resource "oci_core_security_list" "myst_sl" {
     tcp_options {
       min = 22
       max = 22
+    }
+  }
+  ingress_security_rules {
+    description = "ocean-node P2P TCP 9000-9001"
+    protocol    = "6" # TCP
+    source      = "0.0.0.0/0"
+    tcp_options {
+      min = 9000
+      max = 9001
+    }
+  }
+  ingress_security_rules {
+    description = "ocean-node HTTP API 8000"
+    protocol    = "6" # TCP
+    source      = "0.0.0.0/0"
+    tcp_options {
+      min = 8000
+      max = 8000
     }
   }
   egress_security_rules {

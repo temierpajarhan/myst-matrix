@@ -10,8 +10,11 @@
 //!   layer1-bridge --op swarm-tick --input '{"myst_quality":1,...}' --node-id node-01
 //!   layer1-bridge --op swarm-node --role a|b ... (P2P daemon, see `swarm_node`)
 //!   layer1-bridge --op granule-cwasm --file cfc_granule.wasm --out cfc_granule.cwasm
+//!   layer1-bridge --op mitosis --parent node-01 --child node-02 --state-dir DIR
+//!   layer1-bridge --op force-mutate --node node-02 --params '{"reason":"manual"}'
 //!   layer1-bridge --op all
 
+mod lineage;
 mod organism;
 mod swarm_node;
 
@@ -180,12 +183,14 @@ fn op_swarm_tick(args: &[String]) -> Result<serde_json::Value> {
     let archive = arg(args, "--dgm-archive");
     let state_file = arg(args, "--state-file");
     let cwasm = arg(args, "--cwasm");
+    let wasm = arg(args, "--wasm");
     let ticks = arg_usize(args, "--ticks", 1).max(1);
     let memory = match (state_file.as_deref(), cwasm.as_deref()) {
         (Some(state_file), Some(cwasm)) => Some(organism::GranuleMemory {
             cwasm,
             state_file,
             ticks,
+            wasm: wasm.as_deref(),
         }),
         (None, None) => None,
         (Some(_), None) => {
@@ -196,6 +201,33 @@ fn op_swarm_tick(args: &[String]) -> Result<serde_json::Value> {
         }
     };
     organism::swarm_tick(&text, &node_id, now, archive.as_deref(), memory.as_ref())
+}
+
+/// Zygote force 1: `mitosis` copies portable memory, not the payment identity.
+fn op_mitosis(args: &[String]) -> Result<serde_json::Value> {
+    let parent = arg(args, "--parent").ok_or_else(|| anyhow!("--parent <node_id> is required"))?;
+    let child = arg(args, "--child").ok_or_else(|| anyhow!("--child <node_id> is required"))?;
+    let dir = lineage::state_dir(arg(args, "--state-dir").as_deref());
+    lineage::mitosis(&parent, &child, &dir, arg_u64(args, "--now", 1_000))
+}
+
+/// Zygote force 2: `force-mutate` raises gen on demand and closes the old gen.
+fn op_force_mutate(args: &[String]) -> Result<serde_json::Value> {
+    let node = arg(args, "--node").ok_or_else(|| anyhow!("--node <node_id> is required"))?;
+    let params = arg(args, "--params").unwrap_or_else(|| "{}".to_string());
+    let dir = lineage::state_dir(arg(args, "--state-dir").as_deref());
+    let cwasm = arg(args, "--cwasm");
+    let state_file = arg(args, "--state-file");
+    let wasm = arg(args, "--wasm");
+    lineage::force_mutate(
+        &node,
+        &params,
+        &dir,
+        cwasm.as_deref(),
+        state_file.as_deref(),
+        wasm.as_deref(),
+        arg_u64(args, "--now", 1_000),
+    )
 }
 
 /// Compile a real `cfc_granule.wasm` into a serialized `.cwasm` on disk.
@@ -230,6 +262,8 @@ fn main() -> Result<()> {
         "cfc" => op_cfc(&args),
         "swarm-tick" | "swarm_tick" => op_swarm_tick(&args),
         "granule-cwasm" | "granule_cwasm" => op_granule_cwasm(&args),
+        "mitosis" => op_mitosis(&args),
+        "force-mutate" | "force_mutate" => op_force_mutate(&args),
         "swarm-node" | "swarm_node" => {
             swarm_node::run(&args)?;
             Ok(json!({"ok": true, "op": "swarm-node"}))

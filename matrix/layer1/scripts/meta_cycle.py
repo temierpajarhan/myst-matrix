@@ -14,8 +14,10 @@ Run from `matrix/layer1` after `cargo build --release -p bridge_cli`:
 """
 
 import argparse
+import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -98,11 +100,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--bridge", default="target/release/layer1-bridge")
     parser.add_argument("--cwasm", default="target/release/cfc_granule.cwasm")
+    parser.add_argument("--wasm", default="")
     args = parser.parse_args()
 
     bridge = os.path.abspath(args.bridge)
     cwasm = os.path.abspath(args.cwasm)
-    for path in (bridge, cwasm):
+    wasm = os.path.abspath(args.wasm) if args.wasm else ""
+    for path in [bridge, cwasm] + ([wasm] if wasm else []):
         if not os.path.isfile(path):
             print(f"missing artifact: {path}", file=sys.stderr)
             return 2
@@ -189,13 +193,132 @@ def main() -> int:
         check(stale.get("stale") is True, "the 409 is reported as a stale clone",
               stale.get("body"))
 
+    # ----- mitosis: node-01 -> node-02 (portable memory only, new identity) -----
+    mito_dir = os.path.join(workdir, "mitosis")
+    os.makedirs(mito_dir, exist_ok=True)
+    parent_state = os.path.join(mito_dir, "cfc_state-node-01.bin")
+    parent = orchestrator.layer1_call(
+        "swarm-tick", input=json.dumps(GOOD), node_id="node-01",
+        cwasm=cwasm, state_file=parent_state,
+        **(({"wasm": wasm}) if wasm else {}))
+    check(parent is not None, "mitosis parent turned one tick")
+    mito = orchestrator.layer1_mitosis("node-01", "node-02", state_dir=mito_dir,
+                                       now=2000)
+    print("MITOSIS " + json.dumps({
+        "ok": (mito or {}).get("ok"), "parent": (mito or {}).get("parent"),
+        "child": (mito or {}).get("child"), "gen": (mito or {}).get("gen"),
+        "state_bytes": (mito or {}).get("state_bytes"),
+        "hkdf_isolated": (mito or {}).get("hkdf_isolated"),
+        "biscuit_isolated": (mito or {}).get("biscuit_isolated"),
+        "excluded": (mito or {}).get("excluded"),
+        "child_pcd_digest": ((mito or {}).get("child_pcd_digest") or "")[:16],
+    }, separators=(",", ":")), flush=True)
+    check(bool(mito and mito.get("ok")), "mitosis node-01 -> node-02 succeeds")
+    check((mito or {}).get("gen") == 1, "the child starts at gen 1", (mito or {}).get("gen"))
+    check((mito or {}).get("child_pcd_digest") != (mito or {}).get("parent_pcd_digest"),
+          "the child has its own pcd_digest")
+    check((mito or {}).get("hkdf_isolated") is True and (mito or {}).get("biscuit_isolated") is True,
+          "the child HKDF and Biscuit are isolated from the parent")
+    check(os.path.isfile((mito or {}).get("state_file") or ""),
+          "mitosis copied the granule memory to the child")
+    check("keystore" in ((mito or {}).get("excluded") or []),
+          "the payment identity / keystore never crosses mitosis")
+
+    # ----- force-mutate: gen -> gen+1, Pi rotation, old gen closed -----
+    mut_dir = os.path.join(workdir, "mutate")
+    os.makedirs(mut_dir, exist_ok=True)
+    mut_state = os.path.join(mut_dir, "cfc_state-node-07.bin")
+    base = orchestrator.layer1_call(
+        "swarm-tick", input=json.dumps(GOOD), node_id="node-07",
+        cwasm=cwasm, state_file=mut_state,
+        **(({"wasm": wasm}) if wasm else {}))
+    check(base is not None and base.get("gen") == 1, "node-07 starts at gen 1")
+    before_digest = (base or {}).get("pcd_digest") or ""
+    mutated = orchestrator.layer1_force_mutate(
+        "node-07", {"reason": "meta-cycle"}, state_dir=mut_dir,
+        cwasm=cwasm, state_file=mut_state, now=3000)
+    print("FORCE_MUTATE " + json.dumps({
+        "ok": (mutated or {}).get("ok"), "node": (mutated or {}).get("node"),
+        "gen": (mutated or {}).get("gen"),
+        "retired_gen": (mutated or {}).get("retired_gen"),
+        "mode": (mutated or {}).get("mode"),
+        "chiral_bytes": (mutated or {}).get("chiral_bytes"),
+        "chiral_source": (mutated or {}).get("chiral_source"),
+        "casimir": (mutated or {}).get("casimir"),
+        "dgm": (mutated or {}).get("dgm"),
+        "gossip_outbox": (mutated or {}).get("gossip_outbox"),
+    }, separators=(",", ":")), flush=True)
+    check(bool(mutated and mutated.get("ok")), "force-mutate succeeds")
+    check(mutated.get("gen") == 2 and mutated.get("retired_gen") == 1,
+          "force-mutate raises gen 1 -> 2", mutated.get("gen"))
+    check(mutated.get("pcd_digest") != before_digest and len(mutated.get("pcd_digest") or "") == 64,
+          "Pi_gen+1 rotates the epoch digest")
+    check(mutated.get("chiral_bytes") == 128, "force-mutate emits a 128-byte chiral packet",
+          mutated.get("chiral_bytes"))
+    packet_mut = mutated.get("packet") or orchestrator.layer1_public_packet(mutated, "node-07")
+    raw_message = base64.b64decode(packet_mut.get("message_b64") or "")
+    check(len(raw_message) == 128, "the public packet carries 16*8 chiral bytes",
+          len(raw_message))
+    casimir = mutated.get("casimir") or {}
+    check(casimir.get("current_gen") == 2 and 1 in (casimir.get("inhibited") or []),
+          "old gen 1 is closed in the Casimir Gap", casimir.get("inhibited"))
+    outbox = mutated.get("gossip_outbox") or ""
+    check(os.path.isfile(outbox), "iroh-gossip outbox received the envelope", outbox)
+    if os.path.isfile(outbox):
+        with open(outbox, encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        check(bool(lines) and lines[-1].get("gen") == 2 and lines[-1].get("wire_b64"),
+              "outbox holds the gen 2 wire envelope", len(lines))
+
+    # A replay of the retired gen is refused by the Casimir Gap (non-zero exit).
+    stale_input = dict(GOOD, gen=1)
+    proc = subprocess.run(
+        [bridge, "--op", "swarm-tick", "--node-id", "node-07",
+         "--input", json.dumps(stale_input), "--cwasm", cwasm,
+         "--state-file", mut_state] + (["--wasm", wasm] if wasm else []),
+        capture_output=True, text=True, timeout=60)
+    combined = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    print("CASIMIR_GAP " + json.dumps({"exit": proc.returncode,
+                                         "message": combined[:180]}, separators=(",", ":")),
+          flush=True)
+    check(proc.returncode != 0, "stale gen 1 is refused (non-zero exit)", proc.returncode)
+    check("Casimir Gap" in combined or "INHIBITED" in combined,
+          "the refusal names the Casimir Gap", combined[:120])
+
+    # ----- .wasm -> .cwasm rebuild in RAM on an incompatible precompiled module -----
+    if wasm:
+        broken_dir = os.path.join(workdir, "rebuild")
+        os.makedirs(broken_dir, exist_ok=True)
+        broken_cwasm = os.path.join(broken_dir, "cfc_granule.cwasm")
+        with open(broken_cwasm, "wb") as fh:
+            fh.write(b"\x00asm\x00\x00\x00\x00broken-cpu-specific-cwasm" * 4)
+        rebuilt = orchestrator.layer1_call(
+            "swarm-tick", input=json.dumps(GOOD), node_id="node-08",
+            cwasm=broken_cwasm, state_file=os.path.join(broken_dir, "cfc_state.bin"),
+            wasm=wasm)
+        gr = (rebuilt or {}).get("granule") or {}
+        print("CWASM_REBUILD " + json.dumps({
+            "ok": (rebuilt or {}).get("ok"),
+            "cwasm_rebuilt": gr.get("cwasm_rebuilt"),
+            "cwasm_source": gr.get("cwasm_source"),
+            "message_bytes": gr.get("message_bytes"),
+        }, separators=(",", ":")), flush=True)
+        check(bool(rebuilt and rebuilt.get("ok")), "a broken .cwasm still ticks")
+        check(gr.get("cwasm_rebuilt") is True,
+              "the .cwasm is rebuilt in RAM from cfc_granule.wasm", gr.get("cwasm_rebuilt"))
+        check((gr.get("cwasm_source") or "").endswith("cfc_granule.wasm"),
+              "the rebuild source is the portable wasm", gr.get("cwasm_source"))
+        check(gr.get("message_bytes") == 128, "the rebuilt granule emits 128 bytes",
+              gr.get("message_bytes"))
+
     if failures:
         print(f"META CYCLE FAILED: {len(failures)} check(s) failed", file=sys.stderr)
         for item in failures:
             print(f"  - {item}", file=sys.stderr)
         return 1
     print("META CYCLE PASSED: cfc_state.bin restored, meta-capsule built, "
-          "MetaActor /pulse accepted, stale gen refused with 409", flush=True)
+          "MetaActor /pulse accepted, stale gen refused with 409, mitosis ok, "
+          "force-mutate gen+1 with Casimir Gap, cwasm rebuilt from wasm", flush=True)
     return 0
 
 

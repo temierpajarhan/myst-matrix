@@ -1,6 +1,7 @@
 #cloud-config
 # Oracle Always Free VM: multi-stream Layer 0 on tmpfs (RAM only, Zero-Local-Disk).
-# myst needs NET_ADMIN (TUN); urnetwork and bitping work on outbound connections only.
+# myst needs NET_ADMIN (TUN); ocean-node and layer1-bridge work on outbound
+# connections plus the public P2P ports 9000/9001 and HTTP API 8000.
 package_update: true
 packages:
   - docker.io
@@ -27,6 +28,32 @@ write_files:
       RPC_PROXY_CA_CERT=${rpc_proxy_ca_cert}
       WEBDAV_USER=${webdav_user}
       WEBDAV_PASS=${webdav_pass}
+      OCEAN_PRIVATE_KEY=${ocean_private_key}
+      OCEAN_DB_DIR=/var/lib/mysterium-node/ocean-db
+      OCEAN_HEALTH_URL=http://127.0.0.1:8000
+      ALLOWED_ADMINS=${allowed_admins}
+      RPCS=${rpcs}
+      CAPSULE_BUS=${capsule_bus}
+  # ocean-node: pure crypto-only stream next to myst (no NET_ADMIN, no Web2).
+  - path: /opt/ocean.env
+    permissions: '0600'
+    owner: root:root
+    content: |
+      PRIVATE_KEY=${ocean_private_key}
+      DB_TYPE=sqlite
+      DB_PATH=/usr/src/app/databases
+      ALLOWED_ADMINS=${allowed_admins}
+      HTTP_API_PORT=8000
+      P2P_ENABLE_IPV4=true
+      P2P_ENABLE_IPV6=false
+      P2P_ipV4BindTcpPort=9000
+      P2P_ipV4BindWsPort=9001
+      P2P_ANNOUNCE_ADDRESSES=${p2p_announce_addresses}
+      RPCS=${rpcs}
+      PAYMENT_NETWORK=base
+      PAYMENT_WALLET=${beneficiary}
+      NODE_ID=${node_id}
+      CAPSULE_BUS=${capsule_bus}
   # URnetwork reads its JWT from /root/.urnetwork/jwt (mounted from the shared tmpfs).
   - path: /opt/urnetwork.env
     permissions: '0600'
@@ -42,16 +69,19 @@ write_files:
       BITPING_PASSWORD=${bitping_password}
 runcmd:
   - systemctl enable --now docker
-  # Shared RAM-backed root for all streams: myst state + urnetwork jwt + logs.
-  - mkdir -p /run/myst-tmpfs/myst /run/myst-tmpfs/urnetwork /run/myst-tmpfs/bitping
+  # Shared RAM-backed root for all streams: myst state + ocean db + urnetwork jwt + logs.
+  - mkdir -p /run/myst-tmpfs/myst /run/myst-tmpfs/ocean-db /run/myst-tmpfs/urnetwork /run/myst-tmpfs/bitping
   - mount -t tmpfs -o size=${tmpfs_size},mode=0700 tmpfs /run/myst-tmpfs || true
-  - chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork
-  # Oracle Ubuntu images ship an INPUT REJECT rule; insert UDP node ports before it.
+  - chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork /run/myst-tmpfs/ocean-db
+  # Oracle Ubuntu images ship an INPUT REJECT rule; insert node ports before it.
   - iptables -I INPUT 1 -p udp --dport 23000:23029 -j ACCEPT
+  - iptables -I INPUT 1 -p tcp --dport 9000:9001 -j ACCEPT
+  - iptables -I INPUT 1 -p tcp --dport 8000 -j ACCEPT
   - iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT
   - netfilter-persistent save
   - docker pull ${image_url}
-  - docker rm -f myst-mutator urnetwork bitpingd 2>/dev/null || true
+  - docker pull ${ocean_image}
+  - docker rm -f myst-mutator ocean-node urnetwork bitpingd 2>/dev/null || true
   # Non-interactive URnetwork auth: inject a ready JWT into the shared tmpfs.
   - >-
     if [ -n "${ur_jwt_b64}" ]; then
@@ -66,6 +96,13 @@ runcmd:
     --mount type=bind,source=/run/myst-tmpfs/urnetwork,destination=/var/lib/mysterium-node/urnetwork
     --env-file /opt/myst.env
     ${image_url}
+  - >-
+    docker run -d --name ocean-node --restart unless-stopped
+    --network host
+    --cap-drop ALL --security-opt no-new-privileges
+    --env-file /opt/ocean.env
+    --mount type=bind,source=/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases
+    ${ocean_image}
   - >-
     docker run -d --name urnetwork --restart unless-stopped
     --network host

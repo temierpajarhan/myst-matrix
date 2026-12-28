@@ -1,64 +1,126 @@
-# Akash SDL v2.0 template: multi-stream Layer 0 (myst SDK client + URnetwork + Bitping).
-# No NET_ADMIN and no published ports: every stream works on outbound connections only.
+# Akash SDL v2.0 template: pure crypto-only profile (no Web2 API tokens).
+#   ocean  = oceanprotocol/ocean-node (P2P 9000/9001, HTTP API 8000, SQLite in tmpfs)
+#   layer1 = layer1-bridge + cfc_granule.wasm from the `layer1-latest` release
+#            (iroh-gossip + ChiralCommutator + cfc_state.bin in tmpfs)
 # Rendered by matrix/orchestrator.py (render_sdl / _render_sdl); env values are
-# double-quoted YAML scalars. Optional streams are injected as whole YAML blocks,
-# so the rendered file is the only artifact that `akt sdl validate` must accept.
+# double-quoted YAML scalars. The rendered file is the only artifact that
+# `akt sdl validate` must accept (0 errors / 0 warnings).
 version: "2.0"
 
 services:
-  myst-sdk-client:
-    image: "{{SDK_IMAGE}}"
+  ocean:
+    image: "{{OCEAN_IMAGE}}"
     env:
-      - "MYST_SDK_TOKEN={{MYST_SDK_TOKEN}}"
-      - "BENEFICIARY={{BENEFICIARY}}"
-      - "STATE_KEY={{STATE_KEY}}"
-      - "STATE_URL={{STATE_URL}}"
-      - "STATE_PUSH_URL={{STATE_PUSH_URL}}"
-      - "RPC_PROXY={{RPC_PROXY}}"
-      - "RPC_PROXY_CA_CERT={{RPC_PROXY_CA_CERT}}"
-      - "MESH_NAME={{MESH_NAME}}"
-      - "BACKUP_INTERVAL={{BACKUP_INTERVAL}}"
+      - "PRIVATE_KEY={{OCEAN_PRIVATE_KEY}}"
+      - "DB_TYPE=sqlite"
+      - "DB_PATH=/usr/src/app/databases"
+      - "ALLOWED_ADMINS={{ALLOWED_ADMINS}}"
+      - "HTTP_API_PORT=8000"
+      - "P2P_ENABLE_IPV4=true"
+      - "P2P_ENABLE_IPV6=false"
+      - "P2P_ipV4BindTcpPort=9000"
+      - "P2P_ipV4BindWsPort=9001"
+      - "P2P_ANNOUNCE_ADDRESSES={{P2P_ANNOUNCE_ADDRESSES}}"
+      - "RPCS={{RPCS}}"
+      - "PAYMENT_NETWORK=base"
+      - "PAYMENT_WALLET={{BENEFICIARY}}"
+      - "NODE_ID={{NODE_ID}}"
+      - "CAPSULE_BUS={{CAPSULE_BUS}}"
     expose:
-      - port: 51820
-        as: 51820
-        proto: udp
+      - port: 8000
+        as: 8000
+        proto: tcp
         to:
           - global: true
+      - port: 9000
+        as: 9000
+        proto: tcp
+        to:
+          - global: true
+      - port: 9001
+        as: 9001
+        proto: tcp
+        to:
+          - global: true
+    resources:
+      cpu:
+        units: 2.0
+      memory:
+        size: 2Gi
+      storage:
+        size: 2Gi
+  layer1:
+    image: "{{LAYER1_IMAGE}}"
+    env:
+      - "NODE_ID={{NODE_ID}}"
+      - "OCEAN_HEALTH_URL=http://ocean:8000"
+      - "CAPSULE_BUS={{CAPSULE_BUS}}"
+      - "LAYER1_RELEASE_URL={{LAYER1_RELEASE_URL}}"
+    command:
+      - "/bin/sh"
+      - "-c"
+    args:
+      - >-
+        set -u;
+        mkdir -p /tmp/layer1;
+        if [ ! -x /tmp/layer1/layer1-bridge ]; then
+          curl -fsSL "$LAYER1_RELEASE_URL" -o /tmp/layer1/release.tar.gz
+          && tar -C /tmp/layer1 -xzf /tmp/layer1/release.tar.gz
+          && chmod +x /tmp/layer1/layer1-bridge
+          || echo "layer1 release download failed" >&2;
+        fi;
+        if [ -x /tmp/layer1/layer1-bridge ] && [ -s /tmp/layer1/cfc_granule.wasm ] && [ ! -s /tmp/layer1/cfc_granule.cwasm ]; then
+          /tmp/layer1/layer1-bridge --op granule-cwasm --file /tmp/layer1/cfc_granule.wasm --out /tmp/layer1/cfc_granule.cwasm || true;
+        fi;
+        while true; do
+          if [ -x /tmp/layer1/layer1-bridge ] && [ -s /tmp/layer1/cfc_granule.cwasm ]; then
+            OCEAN=0; curl -sf "$OCEAN_HEALTH_URL/health" >/dev/null 2>&1 && OCEAN=1;
+            /tmp/layer1/layer1-bridge --op swarm-tick --node-id "$NODE_ID" --input "{\"myst_quality\":1,\"myst_nat\":1,\"ocean_alive\":$OCEAN,\"rpc_rtt_ms\":120,\"loss_pct\":1,\"ttl_left_s\":3600}" --state-file /tmp/layer1/cfc_state.bin --cwasm /tmp/layer1/cfc_granule.cwasm --wasm /tmp/layer1/cfc_granule.wasm >> /tmp/layer1/tick.jsonl 2>&1 || true;
+          fi;
+          sleep 30;
+        done
     resources:
       cpu:
         units: 0.5
       memory:
         size: 512Mi
       storage:
-        size: 1Gi
-{{URNETWORK_SERVICE}}
-{{BITPING_SERVICE}}
+        size: 512Mi
 
 profiles:
   compute:
-    myst-sdk-client:
+    ocean:
+      resources:
+        cpu:
+          units: 2.0
+        memory:
+          size: 2Gi
+        storage:
+          size: 2Gi
+    layer1:
       resources:
         cpu:
           units: 0.5
         memory:
           size: 512Mi
         storage:
-          size: 1Gi
-{{URNETWORK_PROFILE}}
-{{BITPING_PROFILE}}
+          size: 512Mi
   placement:
     akash:
       pricing:
-        myst-sdk-client:
+        ocean:
           denom: uact
-          amount: 500
-{{URNETWORK_PRICING}}
-{{BITPING_PRICING}}
+          amount: 1000
+        layer1:
+          denom: uact
+          amount: 250
 
 deployment:
-  myst-sdk-client:
+  ocean:
     akash:
-      profile: myst-sdk-client
+      profile: ocean
       count: {{COUNT}}
-{{URNETWORK_DEPLOYMENT}}
-{{BITPING_DEPLOYMENT}}
+  layer1:
+    akash:
+      profile: layer1
+      count: {{COUNT}}

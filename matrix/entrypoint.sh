@@ -49,6 +49,16 @@ NODE_ID="$(STATE_KEY="$STATE_KEY" NODE_ID="${NODE_ID:-}" python3 "$NODE_CFG" nod
 export NODE_ID
 log "NODE_ID=$NODE_ID"
 
+# ---------- crypto-only contour: ocean-node KDF + Holonomy dirs (RAM only) ----------
+CAPSULE_BUS="${CAPSULE_BUS:-iroh-gossip,nostr://,arweave://,skale://CommitAnchor}"
+OCEAN_HEALTH_URL="${OCEAN_HEALTH_URL:-http://127.0.0.1:8000}"
+OCEAN_PRIVATE_KEY="${OCEAN_PRIVATE_KEY:-$(STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" python3 "$NODE_CFG" ocean-key)}"
+ARWEAVE_ED25519_KEY="${ARWEAVE_ED25519_KEY:-$(STATE_KEY="$STATE_KEY" NODE_ID="$NODE_ID" python3 "$NODE_CFG" arweave-key)}"
+LAYER1_STATE_DIR="${LAYER1_STATE_DIR:-$TMPFS_DIR/layer1}"
+OCEAN_DB_DIR="${OCEAN_DB_DIR:-$TMPFS_DIR/ocean-db}"
+export OCEAN_PRIVATE_KEY ARWEAVE_ED25519_KEY CAPSULE_BUS OCEAN_HEALTH_URL
+log "OCEAN_PRIVATE_KEY derived from STATE_KEY+NODE_ID (RAM); capsule bus: $CAPSULE_BUS"
+
 valid_pass() {
   [ -n "$1" ] && [ "$1" != "mystberry" ] && [ "$1" != "changeme" ] && [ "${#1}" -ge 24 ]
 }
@@ -70,6 +80,8 @@ fi
 
 # ---------- tmpfs-only state directory ----------
 mkdir -p "$TMPFS_DIR"
+mkdir -p "$OCEAN_DB_DIR" "$LAYER1_STATE_DIR"
+export LAYER1_STATE_DIR OCEAN_DB_DIR
 is_tmpfs=0
 if grep -q " $TMPFS_DIR tmpfs " /proc/mounts 2>/dev/null; then
   is_tmpfs=1
@@ -147,6 +159,75 @@ try:
 except Exception:
     sys.exit(1)
 PY
+}
+
+ocean_health() {
+  OCEAN_HEALTH_URL="$OCEAN_HEALTH_URL" python3 - <<'PY'
+import os, sys, urllib.request
+base = os.environ.get("OCEAN_HEALTH_URL", "http://127.0.0.1:8000").rstrip("/")
+for path in ("/health", "/api/services/health", "/"):
+    try:
+        with urllib.request.urlopen(base + path, timeout=4) as r:
+            if 200 <= r.status < 400:
+                sys.exit(0)
+    except Exception:
+        continue
+sys.exit(1)
+PY
+}
+
+# ---------- Holonomy: layer1-bridge + granule wasm + cfc_state in tmpfs ----------
+layer1_bridge_path() {
+  for _p in "${LAYER1_BRIDGE:-}" /opt/layer1/layer1-bridge "$LAYER1_STATE_DIR/layer1-bridge"; do
+    if [ -n "$_p" ] && [ -x "$_p" ]; then printf '%s' "$_p"; return 0; fi
+  done
+  return 1
+}
+
+holonomy_tick() {
+  _bin="$(layer1_bridge_path)" || return 0
+  _wasm="${LAYER1_WASM:-$LAYER1_STATE_DIR/cfc_granule.wasm}"
+  [ -s "$_wasm" ] || _wasm=/opt/layer1/cfc_granule.wasm
+  _cwasm="${LAYER1_CWASM:-$LAYER1_STATE_DIR/cfc_granule.cwasm}"
+  [ -s "$_cwasm" ] || _cwasm=/opt/layer1/cfc_granule.cwasm
+  _state="$LAYER1_STATE_DIR/cfc_state-$NODE_ID.bin"
+  _mq=0; api_health && _mq=1 || true
+  _oc=0; ocean_health && _oc=1 || true
+  _in="{\"myst_quality\":$_mq,\"myst_nat\":1,\"ocean_alive\":$_oc,\"rpc_rtt_ms\":120,\"loss_pct\":1,\"ttl_left_s\":3600}"
+  set -- "$_bin" --op swarm-tick --node-id "$NODE_ID" --input "$_in" --state-file "$_state"
+  if [ -s "$_cwasm" ]; then set -- "$@" --cwasm "$_cwasm"; fi
+  if [ -s "$_wasm" ]; then set -- "$@" --wasm "$_wasm"; fi
+  _out="$("$@" 2>>"$TMPFS_DIR/layer1-bridge.log" || true)"
+  [ -n "$_out" ] || return 0
+  printf '%s\n' "$_out" >> "$TMPFS_DIR/layer1-ticks.jsonl"
+  _ev="$(LAYER1_JSON="$_out" python3 - <<'PY'
+import json, os, sys
+try:
+    data = json.loads(os.environ.get("LAYER1_JSON", "{}"))
+except Exception:
+    sys.exit(0)
+if not (data.get("emit") or data.get("mode") == "HANDOFF"):
+    sys.exit(0)
+message = (data.get("granule") or {}).get("message_b64", "")
+record = {
+    "event": "holonomy_shift",
+    "node_id": os.environ.get("NODE_ID", ""),
+    "gen": data.get("gen"),
+    "mode": data.get("mode"),
+    "pcd_digest": data.get("pcd_digest") or data.get("committed") or "",
+    "chiral_bytes": 128,
+    "message_b64": message,
+    "bus": [item for item in os.environ.get("CAPSULE_BUS", "").split(",") if item],
+}
+out = os.path.join(os.environ.get("TMPFS_DIR", "."), "holonomy-outbox.jsonl")
+with open(out, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+print("%s gen=%s digest=%s chiral=128 bus=%s" % (
+    record["mode"], record["gen"], record["pcd_digest"][:16], ",".join(record["bus"])))
+PY
+)"
+  if [ -n "$_ev" ]; then log "layer1 holonomy: $_ev"; fi
+  return 0
 }
 
 wait_health() {
@@ -597,6 +678,9 @@ cleanup() {
   if [ -n "$SLEEP_PID" ]; then
     kill "$SLEEP_PID" 2>/dev/null || true
   fi
+  if [ -n "${HOLONOMY_PID:-}" ]; then
+    kill "$HOLONOMY_PID" 2>/dev/null || true
+  fi
   if [ -n "${MYST_PID:-}" ] && kill -0 "$MYST_PID" 2>/dev/null; then
     kill -TERM "$MYST_PID" 2>/dev/null || true
     _i=0
@@ -621,6 +705,19 @@ cleanup() {
   exit 0
 }
 trap cleanup TERM INT
+
+# ---------- Holonomy loop (layer1-bridge + granule in tmpfs) ----------
+HOLONOMY_PID=""
+if [ "${HOLONOMY_DISABLE:-0}" != "1" ] && layer1_bridge_path >/dev/null 2>&1; then
+  (
+    while true; do
+      holonomy_tick || true
+      sleep "${HOLONOMY_INTERVAL:-60}"
+    done
+  ) &
+  HOLONOMY_PID=$!
+  log "holonomy loop started pid=$HOLONOMY_PID"
+fi
 
 # ---------- start ----------
 launch_myst

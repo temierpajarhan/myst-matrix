@@ -17,6 +17,8 @@ Features:
 import argparse
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import os
 import shlex
@@ -79,6 +81,21 @@ def layer1_cwasm() -> str:
         HERE, "layer1", "target", "release", "cfc_granule.cwasm")
 
 
+def layer1_wasm() -> str:
+    """Path to the portable `cfc_granule.wasm` (the `.cwasm` of another CPU
+    is rebuilt in RAM from this file, so the bundle works on arm64 too)."""
+    candidates = [
+        os.environ.get("LAYER1_WASM", ""),
+        os.path.join(os.path.dirname(layer1_cwasm()), "cfc_granule.wasm"),
+        os.path.join(HERE, "layer1", "target", "wasm32-unknown-unknown", "release",
+                     "cfc_granule.wasm"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return candidates[2]
+
+
 def layer1_state_dir() -> str:
     """Directory that keeps the granule linear memory next to the slot data."""
     return os.environ.get("LAYER1_STATE_DIR") or os.path.join(tempfile.gettempdir(), "myst-layer1")
@@ -103,20 +120,27 @@ class Layer1Unavailable(RuntimeError):
     """`--require-layer1` is set and the Layer 1 bridge cannot answer."""
 
 
-LAYER1_BUNDLE_MEMBERS = ("layer1-bridge", "cfc_granule.cwasm")
+LAYER1_BUNDLE_MEMBERS = ("layer1-bridge", "cfc_granule.cwasm", "cfc_granule.wasm")
+LAYER1_RELEASE_URL = "https://github.com/{repo}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
 
 
 def ensure_layer1_artifacts(url: str = "", dest_dir: str = "") -> dict:
-    """Download the prebuilt bridge + `.cwasm` so a clean VM needs no compiler.
+    """Download the prebuilt bridge + `.cwasm` + `.wasm` so a clean VM needs no compiler.
 
     Looks at the local paths first. Only when one of them is missing does it
-    fetch the release bundle from `LAYER1_BUNDLE_URL` (http/https/file).
+    fetch the release bundle from `LAYER1_BUNDLE_URL` (http/https/file). Without
+    that variable it uses the `layer1-latest` pre-release of this repository.
     """
     binary = layer1_binary()
     cwasm = layer1_cwasm()
     if os.path.isfile(binary) and os.path.isfile(cwasm):
-        return {"ok": True, "binary": binary, "cwasm": cwasm, "downloaded": False}
+        return {"ok": True, "binary": binary, "cwasm": cwasm,
+                "wasm": layer1_wasm(), "downloaded": False}
     url = (url or os.environ.get("LAYER1_BUNDLE_URL", "")).strip()
+    if not url:
+        repo = os.environ.get("LAYER1_RELEASE_REPO") or os.environ.get("GITHUB_REPOSITORY", "")
+        if repo:
+            url = LAYER1_RELEASE_URL.format(repo=repo)
     if not url:
         raise Layer1Unavailable("no local layer1 binary/.cwasm and LAYER1_BUNDLE_URL is unset")
     dest_dir = dest_dir or os.path.dirname(binary) or HERE
@@ -144,8 +168,10 @@ def ensure_layer1_artifacts(url: str = "", dest_dir: str = "") -> dict:
         os.chmod(binary, 0o755)
     if not os.path.isfile(binary) or not os.path.isfile(cwasm):
         raise Layer1Unavailable(f"release bundle {url} did not provide {LAYER1_BUNDLE_MEMBERS}")
-    log_event("layer1_artifacts", binary=binary, cwasm=cwasm, downloaded=True, url=url)
-    return {"ok": True, "binary": binary, "cwasm": cwasm, "downloaded": True}
+    log_event("layer1_artifacts", binary=binary, cwasm=cwasm, wasm=layer1_wasm(),
+              downloaded=True, url=url)
+    return {"ok": True, "binary": binary, "cwasm": cwasm, "wasm": layer1_wasm(),
+            "downloaded": True}
 
 
 # Only opaque, public fields may leave the node in a pulse or a meta-capsule.
@@ -190,20 +216,47 @@ def layer1_public_packet(tick: dict, node_id: str = "") -> dict:
     return assert_public_packet(packet)
 
 
+def meta_capsule_bytes(packet: dict) -> bytes:
+    """The `meta-capsule/v1` header of one public packet (< 10 KiB)."""
+    assert_public_packet(packet)
+    return storage.meta_capsule(
+        packet["gen"], packet["pcd_digest"],
+        bus_pointers={},
+        extra={"source": "layer1-granule", "mode": packet["mode"],
+               "message_b64": packet["message_b64"],
+               "chiral_bytes": packet["chiral_bytes"]},
+    )
+
+
 def pulse_meta_actor(packet: dict, meta_actor_url: str = "", auth_token: str = "",
                      timeout: int = 10) -> dict:
     """POST the public packet to the MetaActor `meta-actor://` bus.
 
-    An old `gen` is refused by the actor with HTTP 409; the reply says so.
+    Contract of `matrix/meta-actor/src/index.ts` `POST /pulse`: JSON fields
+    `gen`, `capsule_b64`, `projection`, `bus_pointers_json`, header `x-node-id`.
+    An old `gen` is refused by the actor with HTTP 409 `STALE_CLONE_REJECTED`.
     """
     base = (meta_actor_url or os.environ.get("META_ACTOR_URL", "")).strip().rstrip("/")
     if not base:
         return {"ok": False, "skipped": True, "reason": "META_ACTOR_URL is unset"}
     token = (auth_token or os.environ.get("ACTOR_AUTH_TOKEN", "")
              or os.environ.get("META_ACTOR_TOKEN", "")).strip()
-    body = json.dumps(assert_public_packet(packet)).encode("utf-8")
-    req = urllib.request.Request(base + "/pulse", data=body, method="POST",
-                                 headers={"Content-Type": "application/json"})
+    assert_public_packet(packet)
+    body = {
+        "gen": int(packet["gen"]),
+        "capsule_b64": base64.b64encode(meta_capsule_bytes(packet)).decode("ascii"),
+        "projection": {
+            "pcd_digest": packet["pcd_digest"],
+            "mode": packet["mode"],
+            "message_b64": packet["message_b64"],
+            "chiral_bytes": packet["chiral_bytes"],
+        },
+        "bus_pointers_json": json.dumps({}, separators=(",", ":")),
+    }
+    req = urllib.request.Request(base + "/pulse",
+                                 data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "x-node-id": str(packet.get("node_id") or "")})
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
@@ -217,6 +270,152 @@ def pulse_meta_actor(packet: dict, meta_actor_url: str = "", auth_token: str = "
         return {"ok": False, "status": 0, "error": str(exc)[:200]}
 
 
+def push_meta_capsule(packet: dict, meta_actor_url: str = "", auth_token: str = "",
+                      timeout: int = 10) -> dict:
+    """POST the capsule of a new generation to MetaActor `POST /capsule`.
+
+    This is what moves the actor `gen` forward. The actor answers 409
+    `STALE_CLONE_REJECTED` when `gen` is not newer than its current one.
+    """
+    base = (meta_actor_url or os.environ.get("META_ACTOR_URL", "")).strip().rstrip("/")
+    if not base:
+        return {"ok": False, "skipped": True, "reason": "META_ACTOR_URL is unset"}
+    token = (auth_token or os.environ.get("ACTOR_AUTH_TOKEN", "")
+             or os.environ.get("META_ACTOR_TOKEN", "")).strip()
+    body = {
+        "gen": int(packet["gen"]),
+        "capsule": {"schema": "meta-capsule/v1",
+                    "blob": base64.b64encode(meta_capsule_bytes(packet)).decode("ascii")},
+        "bus_pointers": {},
+    }
+    req = urllib.request.Request(base + "/capsule",
+                                 data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "x-node-id": str(packet.get("node_id") or "")})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            reply = resp.read().decode("utf-8", "replace")
+            return {"ok": True, "status": resp.status, "body": reply[:300]}
+    except urllib.error.HTTPError as exc:
+        reply = exc.read()[:300].decode("utf-8", "replace")
+        return {"ok": False, "status": exc.code, "stale": exc.code == 409, "body": reply}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "status": 0, "error": str(exc)[:200]}
+
+
+# Crypto-only capsule / control bus (no Web2 login, no API key).
+CAPSULE_BUS = ("iroh-gossip", "nostr://", "arweave://", "skale://CommitAnchor")
+DEFAULT_CAPSULE_BUS = ",".join(CAPSULE_BUS)
+# ocean-node RPCS map: chainId -> {rpc, chainId, network, chunkSize}.
+DEFAULT_RPCS = {
+    "8453": {"rpc": "https://mainnet.base.org", "chainId": 8453, "network": "base", "chunkSize": 1000},
+    "1": {"rpc": "https://ethereum-rpc.publicnode.com", "chainId": 1, "network": "mainnet", "chunkSize": 1000},
+    "137": {"rpc": "https://polygon-bor-rpc.publicnode.com", "chainId": 137, "network": "polygon", "chunkSize": 1000},
+}
+DEFAULT_ALLOWED_ADMINS = '["0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"]'
+DEFAULT_OCEAN_IMAGE = "oceanprotocol/ocean-node:6.2.0"
+DEFAULT_OCEAN_HEALTH_URL = "http://127.0.0.1:8000"
+LAYER1_RELEASE_URL_DEFAULT = (
+    "https://github.com/{repo}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz"
+)
+
+
+def derive_ocean_key(state_key: str, node_id: str) -> str:
+    """OCEAN_PRIVATE_KEY = 0x + HMAC-SHA256(STATE_KEY, "ocean:" + NODE_ID)."""
+    msg = ("ocean:" + node_id).encode("utf-8")
+    return "0x" + hmac.new(state_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def derive_arweave_key(state_key: str, node_id: str) -> str:
+    """Ed25519 seed hex for arweave:// from STATE_KEY (RAM only)."""
+    msg = ("arweave:" + node_id).encode("utf-8")
+    return hmac.new(state_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _sdl_values(cfg: "Config", node_id: str, env: dict, redact: bool = False) -> dict:
+    repo = os.environ.get("LAYER1_RELEASE_REPO") or os.environ.get("GITHUB_REPOSITORY", "")
+    layer1_url = os.environ.get("LAYER1_BUNDLE_URL", "").strip()
+    if not layer1_url:
+        layer1_url = LAYER1_RELEASE_URL_DEFAULT.format(repo=repo or "temierpajarhan/myst-matrix")
+    values = {
+        "OCEAN_IMAGE": cfg.ocean_image,
+        "LAYER1_IMAGE": cfg.layer1_image or cfg.image or "curlimages/curl:8.10.1",
+        "OCEAN_PRIVATE_KEY": cfg.ocean_key(node_id),
+        "ALLOWED_ADMINS": cfg.allowed_admins,
+        "P2P_ANNOUNCE_ADDRESSES": cfg.p2p_announce_addresses,
+        "RPCS": cfg.rpcs,
+        "CAPSULE_BUS": cfg.capsule_bus,
+        "LAYER1_RELEASE_URL": layer1_url,
+        "STATE_KEY": cfg.state_key,
+        "BENEFICIARY": cfg.beneficiary,
+        "NODE_ID": node_id,
+        "SDK_IMAGE": cfg.sdk_image,
+        "MYST_SDK_TOKEN": cfg.sdk_token,
+        "STATE_URL": env.get("STATE_URL", ""),
+        "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
+        "RPC_PROXY": cfg.rpc_proxy,
+        "RPC_PROXY_CA_CERT": cfg.rpc_proxy_ca_cert,
+        "META_ACTOR_URL": cfg.meta_actor_url,
+        "ACTOR_AUTH_TOKEN": cfg.actor_auth_token,
+        "MESH_NAME": cfg.mesh_name,
+        "BACKUP_INTERVAL": cfg.backup_interval,
+        "COUNT": "1",
+    }
+    redacted = set()
+    if redact:
+        redacted = {"OCEAN_PRIVATE_KEY", "STATE_KEY", "MYST_SDK_TOKEN", "ACTOR_AUTH_TOKEN",
+                    "UR_JWT_B64", "UR_AUTH_CODE", "BITPING_PASSWORD"}
+    out = {}
+    for key, value in values.items():
+        text = str(value)
+        if redact and key in redacted:
+            text = f"REDACTED_{key}_{len(text)}_CHARS"
+        out[key] = text if key == "COUNT" else _yaml_dq_inner(text)
+    out["COUNT"] = "1"
+    return out
+
+
+def layer1_mitosis(parent: str, child: str, state_dir: str = "", now: int = 1000):
+    """`--op mitosis --parent <id> --child <id>`: portable memory only."""
+    kwargs = {"parent": parent, "child": child, "now": now}
+    if state_dir:
+        kwargs["state_dir"] = state_dir
+    return layer1_call("mitosis", timeout=60, **kwargs)
+
+
+def layer1_force_mutate(node: str, params: dict = None, state_dir: str = "",
+                        cwasm: str = "", state_file: str = "", now: int = 1000,
+                        meta_actor_url: str = "", auth_token: str = "") -> dict:
+    """`--op force-mutate`: gen+1 on demand, pulse to MetaActor, old gen closed.
+
+    The bridge raises `gen`, shifts `Pi_gen+1`, writes the DGM branch, queues
+    the iroh-gossip envelope and closes the retired gen in the Casimir Gap. This
+    wrapper then pushes the pulse and the new capsule to MetaActor, so the old
+    gen is refused with 409 from now on.
+    """
+    kwargs = {"node": node, "now": now,
+              "params": json.dumps(params or {}, separators=(",", ":"), sort_keys=True)}
+    if state_dir:
+        kwargs["state_dir"] = state_dir
+    if cwasm:
+        kwargs["cwasm"] = cwasm
+        wasm = layer1_wasm()
+        if wasm and os.path.isfile(wasm):
+            kwargs["wasm"] = wasm
+    if state_file:
+        kwargs["state_file"] = state_file
+    out = layer1_call("force-mutate", timeout=60, **kwargs)
+    if not out:
+        return {}
+    packet = layer1_public_packet(out, node)
+    out["pulse"] = pulse_meta_actor(packet, meta_actor_url, auth_token)
+    out["capsule_push"] = push_meta_capsule(packet, meta_actor_url, auth_token)
+    out["packet"] = packet
+    return out
+
+
 def publish_meta_capsule(packet: dict, target_url: str = "") -> dict:
     """Build the Arweave-safe `meta-capsule/v1` header for the same packet.
 
@@ -224,13 +423,7 @@ def publish_meta_capsule(packet: dict, target_url: str = "") -> dict:
     is only built, so a dry run stays offline.
     """
     assert_public_packet(packet)
-    header = storage.meta_capsule(
-        packet["gen"], packet["pcd_digest"],
-        bus_pointers={},
-        extra={"source": "layer1-granule", "mode": packet["mode"],
-               "message_b64": packet["message_b64"],
-               "chiral_bytes": packet["chiral_bytes"]},
-    )
+    header = meta_capsule_bytes(packet)
     result = {"ok": True, "bytes": len(header), "schema": "meta-capsule/v1"}
     url = (target_url or os.environ.get("META_CAPSULE_URL", "")).strip()
     if url:
@@ -416,6 +609,13 @@ def _yaml_dq_inner(value) -> str:
 
 
 class Config:
+    def ocean_key(self, node_id: str) -> str:
+        """OCEAN_PRIVATE_KEY for one slot: env override or KDF from STATE_KEY."""
+        if self.ocean_private_key_env:
+            key = self.ocean_private_key_env
+            return key if key.startswith("0x") else "0x" + key
+        return derive_ocean_key(self.state_key, node_id)
+
     def __init__(self, dry_run: bool = False):
         owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "")
         tag = os.environ.get("IMAGE_TAG", "1.43.8-matrix")
@@ -465,6 +665,17 @@ class Config:
         self.akash_api_key = os.environ.get("AKASH_API_KEY", "").strip()
         self.akash_organization_id = os.environ.get("AKASH_ORGANIZATION_ID", "").strip()
         self.sdk_token = (os.environ.get("MYST_SDK_TOKEN") or os.environ.get("MMN_API_KEY") or "").strip()
+        # Pure crypto-only contour: no AKASH_API_KEY / MYST_SDK_TOKEN / Cloudflare.
+        self.crypto_only = str(os.environ.get("CRYPTO_ONLY", "1")).strip().lower() not in ("0", "false", "no", "off")
+        self.ocean_image = os.environ.get("OCEAN_IMAGE", DEFAULT_OCEAN_IMAGE)
+        self.layer1_image = os.environ.get("LAYER1_IMAGE", "").strip()
+        self.allowed_admins = os.environ.get("ALLOWED_ADMINS", DEFAULT_ALLOWED_ADMINS).strip() or DEFAULT_ALLOWED_ADMINS
+        self.rpcs = os.environ.get("RPCS", json.dumps(DEFAULT_RPCS, separators=(",", ":"))).strip()
+        self.p2p_announce_addresses = os.environ.get("P2P_ANNOUNCE_ADDRESSES", "[]").strip() or "[]"
+        self.capsule_bus = os.environ.get("CAPSULE_BUS", DEFAULT_CAPSULE_BUS).strip() or DEFAULT_CAPSULE_BUS
+        self.ocean_health_url = os.environ.get("OCEAN_HEALTH_URL", DEFAULT_OCEAN_HEALTH_URL).strip()
+        self.ocean_private_key_env = os.environ.get("OCEAN_PRIVATE_KEY", "").strip()
+        self.akash_authz = os.environ.get("AKASH_AUTHZ", "").strip()
         self.akash_bid_timeout = float(os.environ.get("AKASH_BID_TIMEOUT", "90"))
         self.akash_bid_poll = float(os.environ.get("AKASH_BID_POLL", "5"))
         self.akash_lease_retries = int(os.environ.get("AKASH_LEASE_RETRIES", "3"))
@@ -602,6 +813,19 @@ class LockManager:
 # ---------------------------------------------------------------------------
 # drivers
 # ---------------------------------------------------------------------------
+OCEAN_HEALTH_PY = (
+    "import sys,urllib.request\n"
+    "base=(sys.argv[1] if len(sys.argv)>1 else 'http://127.0.0.1:8000').rstrip('/')\n"
+    "for path in ('/health','/api/services/health','/'):\n"
+    "    try:\n"
+    "        with urllib.request.urlopen(base+path,timeout=4) as r:\n"
+    "            if 200 <= r.status < 400:\n"
+    "                sys.exit(0)\n"
+    "    except Exception:\n"
+    "        continue\n"
+    "sys.exit(1)\n"
+)
+
 API_GET_PY = (
     "import json,sys,urllib.request,urllib.error\n"
     "path=sys.argv[1]\n"
@@ -748,6 +972,15 @@ class Driver:
     def stream_procs(self, node_id: str) -> dict:
         """Map of Layer-0 streams running inside the target: myst/urnetwork/bitping."""
         return {}
+
+    def ocean_alive(self, node_id: str) -> bool:
+        """Real health check of the local ocean-node HTTP API (127.0.0.1:8000)."""
+        try:
+            proc = self.exec_in_node(node_id, ["python3", "-c", OCEAN_HEALTH_PY,
+                                               self.cfg.ocean_health_url])
+        except Exception:
+            return False
+        return proc is not None and proc.returncode == 0
 
     def api_get(self, node_id: str, path: str):
         if not self.has_tequilapi:
@@ -947,6 +1180,13 @@ class OracleDriver(Driver):
             "bitping_image": self.cfg.bitping_image,
             "bitping_email": self.cfg.bitping_email,
             "bitping_password": self.cfg.bitping_password,
+            "ocean_image": self.cfg.ocean_image,
+            "ocean_private_key": self.cfg.ocean_key(node_id or "node-01"),
+            "ocean_health_url": self.cfg.ocean_health_url,
+            "allowed_admins": self.cfg.allowed_admins,
+            "rpcs": self.cfg.rpcs,
+            "capsule_bus": self.cfg.capsule_bus,
+            "p2p_announce_addresses": self.cfg.p2p_announce_addresses,
             "webdav_user": self.cfg.webdav_user,
             "webdav_pass": self.cfg.webdav_pass,
             "ssh_public_key": self.cfg.oracle_ssh_public_key,
@@ -1091,31 +1331,15 @@ class AkashDriver(Driver):
             raise DriverError(f"akash target {self.target}: no lease for {node_id}")
         return json.load(open(path))
 
-    def _render_sdl(self, node_id, env):
+    def _render_sdl(self, node_id, env, redact: bool = False):
         template = open(self.cfg.sdl_template).read()
-        mapping = {
-            "SDK_IMAGE": self.cfg.sdk_image,
-            "MYST_SDK_TOKEN": self.cfg.sdk_token or self.cfg.mmn_api_key,
-            "BENEFICIARY": self.cfg.beneficiary,
-            "STATE_KEY": self.cfg.state_key,
-            "STATE_URL": env.get("STATE_URL", ""),
-            "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
-            "RPC_PROXY": self.cfg.rpc_proxy,
-            "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
-            "META_ACTOR_URL": self.cfg.meta_actor_url,
-            "ACTOR_AUTH_TOKEN": self.cfg.actor_auth_token,
-            "MESH_NAME": self.cfg.mesh_name,
-            "BACKUP_INTERVAL": self.cfg.backup_interval,
-            "COUNT": "1",
-        }
-        mapping = {k: _yaml_dq_inner(v) for k, v in mapping.items()}
-        mapping["COUNT"] = "1"
+        mapping = _sdl_values(self.cfg, node_id, env, redact=redact)
         for key, value in mapping.items():
             template = template.replace("{{" + key + "}}", str(value))
-        for key, block in _sdl_stream_blocks(self.cfg).items():
-            template = template.replace("{{" + key + "}}", block)
-        if not self.cfg.sdk_image:
-            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
+        if not self.cfg.ocean_image:
+            raise DriverError("OCEAN_IMAGE is not set")
+        if redact:
+            return template
         os.makedirs(self.workdir, exist_ok=True)
         path = os.path.join(self.workdir, f"deploy-{node_id}.yaml")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1138,6 +1362,12 @@ class AkashDriver(Driver):
                     return found
         return None
 
+    def _authz_args(self) -> list:
+        """On-chain AuthZ: spend uact through a granter without a Console API key."""
+        if self.cfg.akash_authz:
+            return ["--authz", self.cfg.akash_authz]
+        return []
+
     def deploy(self, node_id: str, env: dict) -> str:
         binary = self._require("bin")
         sdl = self._render_sdl(node_id, env)
@@ -1145,7 +1375,7 @@ class AkashDriver(Driver):
             binary, "tx", "deployment", "create", sdl,
             "--from", self.cfg.akash_key, "--node", self.cfg.akash_node,
             "--chain-id", self.cfg.akash_chain_id, "-y", "-o", "json",
-        ], timeout=300)
+        ] + self._authz_args(), timeout=300)
         try:
             tx = json.loads(proc.stdout)
         except Exception:
@@ -1209,7 +1439,7 @@ class AkashDriver(Driver):
         self._run([binary, "tx", "deployment", "close", "--owner", owner,
                    "--dseq", lease["dseq"], "--from", self.cfg.akash_key,
                    "--node", self.cfg.akash_node, "--chain-id", self.cfg.akash_chain_id,
-                   "-y", "-o", "json"], timeout=300, check=False)
+                   "-y", "-o", "json"] + self._authz_args(), timeout=300, check=False)
         try:
             os.remove(self._lease_path(node_id))
         except FileNotFoundError:
@@ -1275,7 +1505,7 @@ class AkashConsoleDriver(Driver):
     scheme = "akash-console"
     has_tequilapi = False
     probe_after_deploy = True
-    SECRET_ENV = ("MYST_SDK_TOKEN", "STATE_KEY", "UR_JWT_B64", "UR_AUTH_CODE", "BITPING_PASSWORD")
+    SECRET_ENV = ("STATE_KEY", "OCEAN_PRIVATE_KEY", "ARWEAVE_ED25519_KEY")
 
     def __init__(self, target: str, cfg: Config):
         super().__init__(target, cfg)
@@ -1364,32 +1594,12 @@ class AkashConsoleDriver(Driver):
 
     # ----- SDL -----
     def render_sdl(self, node_id: str, env: dict, redact: bool = False) -> str:
-        if not self.cfg.sdk_image:
-            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
+        if not self.cfg.ocean_image:
+            raise DriverError("OCEAN_IMAGE is not set")
         with open(self.cfg.sdl_template, "r", encoding="utf-8") as fh:
             template = fh.read()
-        values = {
-            "SDK_IMAGE": self.cfg.sdk_image,
-            "MYST_SDK_TOKEN": self.cfg.sdk_token,
-            "BENEFICIARY": self.cfg.beneficiary,
-            "STATE_KEY": self.cfg.state_key,
-            "STATE_URL": env.get("STATE_URL", ""),
-            "STATE_PUSH_URL": env.get("STATE_PUSH_URL", ""),
-            "RPC_PROXY": self.cfg.rpc_proxy,
-            "RPC_PROXY_CA_CERT": self.cfg.rpc_proxy_ca_cert,
-            "META_ACTOR_URL": self.cfg.meta_actor_url,
-            "ACTOR_AUTH_TOKEN": self.cfg.actor_auth_token,
-            "MESH_NAME": self.cfg.mesh_name,
-            "BACKUP_INTERVAL": self.cfg.backup_interval,
-            "COUNT": "1",
-        }
-        for key, value in values.items():
-            text = str(value)
-            if redact and key in self.SECRET_ENV:
-                text = f"REDACTED_{key}_{len(text)}_CHARS"
-            template = template.replace("{{" + key + "}}", _yaml_dq_inner(text))
-        for key, block in _sdl_stream_blocks(self.cfg, redact=redact).items():
-            template = template.replace("{{" + key + "}}", block)
+        for key, value in _sdl_values(self.cfg, node_id, env, redact=redact).items():
+            template = template.replace("{{" + key + "}}", str(value))
         return template
 
     # ----- deployments -----
@@ -1521,10 +1731,11 @@ class AkashConsoleDriver(Driver):
         return False
 
     def deploy(self, node_id: str, env: dict, standby: bool = False) -> str:
-        if not self.cfg.sdk_image:
-            raise DriverError("SDK_IMAGE is not set (set SDK_IMAGE or GITHUB_REPOSITORY_OWNER)")
-        if not self.cfg.sdk_token:
-            raise DriverError("MYST_SDK_TOKEN is required for akash-console deployments")
+        if not self.cfg.crypto_only or self.cfg.sdk_token:
+            if not self.cfg.sdk_token:
+                raise DriverError("MYST_SDK_TOKEN is required for akash-console deployments")
+        if not self.cfg.ocean_image:
+            raise DriverError("OCEAN_IMAGE is not set")
         path = self._standby_path(node_id) if standby else self._lease_path(node_id)
         if not standby:
             existing = self._read_record(path)
@@ -1797,6 +2008,15 @@ class Orchestrator:
             "BITPING_IMAGE": self.cfg.bitping_image,
             "BITPING_EMAIL": self.cfg.bitping_email,
             "BITPING_PASSWORD": self.cfg.bitping_password,
+            "OCEAN_PRIVATE_KEY": self.cfg.ocean_key(node_id),
+            "OCEAN_DB_DIR": os.path.join(os.environ.get("TMPFS_DIR", "/var/lib/mysterium-node"), "ocean-db"),
+            "OCEAN_IMAGE": self.cfg.ocean_image,
+            "OCEAN_HEALTH_URL": self.cfg.ocean_health_url,
+            "ALLOWED_ADMINS": self.cfg.allowed_admins,
+            "RPCS": self.cfg.rpcs,
+            "CAPSULE_BUS": self.cfg.capsule_bus,
+            "ARWEAVE_ED25519_KEY": derive_arweave_key(self.cfg.state_key, node_id),
+            "CRYPTO_ONLY": "1" if self.cfg.crypto_only else "0",
         }
 
     def _reserve_target(self, slot: Slot):
@@ -2079,6 +2299,8 @@ class Orchestrator:
     # ----- monitoring -----
     def active_streams(self) -> list:
         names = ["myst"]
+        if self.cfg.crypto_only:
+            names.append("ocean")
         if self.cfg.ur_jwt_b64 or self.cfg.ur_auth_code:
             names.append("urnetwork")
         if self.cfg.bitping_email and self.cfg.bitping_password:
@@ -2093,12 +2315,20 @@ class Orchestrator:
                 procs = drv.stream_procs(slot.node_id) or {}
             except Exception as exc:
                 log_event("stream_probe_error", node_id=slot.node_id, error=str(exc)[:200])
+        ocean_ok = False
+        if drv is not None and running:
+            try:
+                ocean_ok = bool(drv.ocean_alive(slot.node_id))
+            except Exception as exc:
+                log_event("ocean_probe_error", node_id=slot.node_id, error=str(exc)[:200])
         out = {}
         for name in self.active_streams():
             if not running:
                 out[name] = "down"
             elif name == "myst":
                 out[name] = "ok" if (not drv.has_tequilapi or quality) else "degraded"
+            elif name == "ocean":
+                out[name] = "ok" if ocean_ok else "down"
             elif name in procs:
                 out[name] = "ok" if procs.get(name) else "down"
             else:
@@ -2111,7 +2341,7 @@ class Orchestrator:
         metrics = {
             "myst_quality": 1 if out.get("myst") == "ok" else 0,
             "myst_nat": 1,
-            "ocean_alive": 1 if out.get("urnetwork") == "ok" else 0,
+            "ocean_alive": 1 if ocean_ok else 0,
             "rpc_rtt_ms": 0,
             "loss_pct": 0,
             "ttl_left_s": self.locks.ttl_remaining(slot.node_id),
@@ -2121,6 +2351,8 @@ class Orchestrator:
             # Continuous CfC / Flow-Lenia memory of this slot.
             granule = {"cwasm": layer1_cwasm(),
                        "state_file": layer1_state_file(slot.node_id)}
+            if os.path.isfile(layer1_wasm()):
+                granule["wasm"] = layer1_wasm()
         organism = layer1_call("swarm-tick", input=json.dumps(metrics),
                                node_id=slot.node_id, **granule)
         if organism and organism.get("ok"):
@@ -2278,10 +2510,20 @@ def main() -> int:
                     help="zero-balance mode: akash-console driver + SDK image, rotate every TRIAL_TTL_SECONDS")
     ap.add_argument("--dry-run", action="store_true",
                     help="validate configuration and print the plan without network calls")
+    ap.add_argument("--crypto-only", dest="crypto_only", action="store_true", default=None,
+                    help="pure crypto-only contour: no Web2 tokens, akt + AuthZ + uact (default)")
+    ap.add_argument("--no-crypto-only", dest="crypto_only", action="store_false",
+                    help="allow the legacy Akash Console API / SDK token path")
     ap.add_argument("--require-layer1", action="store_true",
                     help="missing layer1-bridge or .cwasm is a hard error, not a silent skip")
     ap.add_argument("--layer1-selftest", action="store_true",
                     help="call layer1-bridge --op swarm-tick in both modes and exit")
+    ap.add_argument("--mitosis", default="",
+                    help="parent node id: copy only portable memory to --child")
+    ap.add_argument("--child", default="", help="new node id for --mitosis")
+    ap.add_argument("--force-mutate", default="",
+                    help="node id: raise gen+1 on demand, push a pulse, close the old gen")
+    ap.add_argument("--params", default="", help="JSON parameters for --force-mutate")
     args = ap.parse_args()
 
     # ~/.env is the operator secret store; repo .env is optional. Existing env wins.
@@ -2303,16 +2545,41 @@ def main() -> int:
             return 2
     if args.layer1_selftest:
         return layer1_selftest()
+    if args.mitosis:
+        if not args.child:
+            log_event("mitosis_missing_child", parent=args.mitosis)
+            return 2
+        out = layer1_mitosis(args.mitosis, args.child, layer1_state_dir())
+        print(json.dumps(out or {"ok": False}, indent=2))
+        return 0 if out and out.get("ok") else 1
+    if args.force_mutate:
+        try:
+            params = json.loads(args.params) if args.params else {}
+        except ValueError as exc:
+            log_event("force_mutate_bad_params", error=str(exc))
+            return 2
+        out = layer1_force_mutate(
+            args.force_mutate, params, state_dir=layer1_state_dir(),
+            cwasm=layer1_cwasm(), state_file=layer1_state_file(args.force_mutate),
+            meta_actor_url=os.environ.get("META_ACTOR_URL", "").strip().rstrip("/"),
+            auth_token=os.environ.get("ACTOR_AUTH_TOKEN", "").strip())
+        print(json.dumps(out or {"ok": False}, indent=2))
+        return 0 if out and out.get("ok") else 1
 
     cfg = Config(dry_run=args.dry_run)
+    if args.crypto_only is not None:
+        cfg.crypto_only = bool(args.crypto_only)
     if args.slots:
         cfg.slots = args.slots
     if args.targets:
         cfg.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    elif cfg.crypto_only and not os.environ.get("NODE_TARGETS") and cfg.akash_key:
+        # Crypto-only default: on-chain akt deploy, no Console API key.
+        cfg.targets = ["akash:crypto"]
     if args.zero_flight:
         cfg.zero_flight = True
-        if not args.targets:
-            cfg.targets = ["akash-console:zero"]
+        if not args.targets and not os.environ.get("NODE_TARGETS"):
+            cfg.targets = ["akash:crypto"] if cfg.crypto_only else ["akash-console:zero"]
         cfg.trial_ttl = int(os.environ.get("TRIAL_TTL_SECONDS", "79200"))
         cfg.handoff_lead_seconds = int(os.environ.get("HANDOFF_LEAD_SECONDS", "1800"))
 
@@ -2320,21 +2587,32 @@ def main() -> int:
 
     if args.dry_run:
         missing = []
-        if not cfg.sdk_image:
-            missing.append("SDK_IMAGE")
-        if not cfg.sdk_token:
-            missing.append("MYST_SDK_TOKEN")
-        if not cfg.akash_api_key:
-            missing.append("AKASH_API_KEY")
+        if not cfg.ocean_image:
+            missing.append("OCEAN_IMAGE")
+        if not cfg.crypto_only:
+            if not cfg.sdk_image:
+                missing.append("SDK_IMAGE")
+            if not cfg.sdk_token:
+                missing.append("MYST_SDK_TOKEN")
+            if not cfg.akash_api_key:
+                missing.append("AKASH_API_KEY")
         if not cfg.state_key or cfg.state_key == "DRY_RUN_PLACEHOLDER_STATE_KEY":
             missing.append("STATE_KEY")
         plan = {
             "mode": "zero-flight" if cfg.zero_flight else "standard",
             "dry_run": True,
+            "crypto_only": cfg.crypto_only,
             "network_calls": 0,
             "targets": cfg.targets,
             "slots": [s.node_id for s in orch.slots],
-            "driver": "akash-console",
+            "driver": ("akash" if any(t.startswith("akash:") for t in cfg.targets) else "akash-console"),
+            "ocean_image": cfg.ocean_image,
+            "ocean_private_key_kdf": "0x + HMAC-SHA256(STATE_KEY, \"ocean:\" + NODE_ID)",
+            "ocean_health_url": cfg.ocean_health_url,
+            "allowed_admins": cfg.allowed_admins,
+            "capsule_bus": cfg.capsule_bus.split(","),
+            "rpcs_chains": sorted((json.loads(cfg.rpcs) if cfg.rpcs.startswith("{") else {}).keys()),
+            "akash_authz_set": bool(cfg.akash_authz),
             "sdk_image": cfg.sdk_image,
             "beneficiary": cfg.beneficiary,
             "akash_console_url": cfg.akash_console_url,
@@ -2353,11 +2631,19 @@ def main() -> int:
             "missing": missing,
         }
         target = cfg.targets[0] if cfg.targets else ""
-        if target.startswith("akash-console") and cfg.sdk_image:
+        if target.startswith("akash-console"):
             try:
                 drv = orch.driver(target)
                 env = orch.slot_env(orch.slots[0].node_id)
                 plan["sdl_preview_redacted"] = drv.render_sdl(orch.slots[0].node_id, env, redact=True)
+            except Exception as exc:
+                plan["sdl_preview_error"] = str(exc)
+        elif target.startswith("akash:"):
+            try:
+                drv = orch.driver(target)
+                env = orch.slot_env(orch.slots[0].node_id)
+                plan["sdl_preview_redacted"] = drv._render_sdl(
+                    orch.slots[0].node_id, env, redact=True)
             except Exception as exc:
                 plan["sdl_preview_error"] = str(exc)
         print(json.dumps(plan, indent=2))
