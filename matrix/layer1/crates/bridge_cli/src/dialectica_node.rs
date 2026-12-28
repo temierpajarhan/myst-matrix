@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use epoch_crypto::{reversible_distill, CoeffectBudget, RevocationRegistry, SlotAuthority};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointId};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{arg, arg_u64};
@@ -111,7 +111,7 @@ async fn run_minus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8]) -> R
     let flen = feedback.len() as u32;
     send.write_all(&flen.to_be_bytes()).await.context("write flen")?;
     send.write_all(&feedback).await.context("write feedback")?;
-    let _ = send.finish().await;
+    let _ = send.finish();
     let _ = send.stopped().await;
 
     println!("{}", json!({
@@ -147,7 +147,7 @@ async fn run_plus(endpoint: &Endpoint, bytes: &[u8], gen: u64, key: &[u8], peer:
     let n = distilled.len() as u32;
     send.write_all(&n.to_be_bytes()).await.context("write n")?;
     send.write_all(&distilled).await.context("write payload")?;
-    let _ = send.finish().await;
+    let _ = send.finish();
     let _ = send.stopped().await;
 
     // Receive bwd_feedback.
