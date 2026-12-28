@@ -101,6 +101,23 @@ impl GranuleSession {
         Ok(raw)
     }
 
+    /// Write raw bytes into the guest's linear memory at `offset`.
+    pub fn write_bytes(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.memory
+            .write(&mut self.store, offset, bytes)
+            .with_context(|| format!("write {offset}"))?;
+        Ok(())
+    }
+
+    /// Read raw bytes from the guest's linear memory at `offset`.
+    pub fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        self.memory
+            .read(&self.store, offset, &mut buf)
+            .with_context(|| format!("read {offset}"))?;
+        Ok(buf)
+    }
+
     /// Snapshot linear memory (the whole granule state).
     pub fn save_state(&self) -> Result<Vec<u8>> {
         let size = self.memory.data_size(&self.store);
@@ -123,8 +140,10 @@ impl GranuleSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CELLS_OFFSET, EPOCH_OFFSET, ERROR_OFFSET, MESSAGE_BYTES, MESSAGE_OFFSET};
+    use std::io::Write as _;
 
-    /// Minimal granule that obeys the ABI: decision 3, counter at offset 64.
+    /// Minimal granule that obeys the decide ABI: decision 3, counter at 64.
     const GRANULE_WAT: &str = r#"
 (module
   (memory (export "memory") 1)
@@ -134,6 +153,39 @@ mod tests {
       (i32.add (i32.load (i32.const 64)) (i32.const 1)))
     (i32.const 3)))
 "#;
+
+    fn all_zero(bytes: &[u8]) -> bool {
+        bytes.iter().all(|byte| *byte == 0)
+    }
+
+    /// Load the real `cfc_granule.wasm` built by CI. There is no WAT fallback:
+    /// a missing or tiny stub module fails the test.
+    fn real_granule_wasm() -> (String, Vec<u8>) {
+        let path = std::env::var("CFC_GRANULE_WASM").expect(
+            "CFC_GRANULE_WASM must point at the real cfc_granule.wasm \
+             (cargo build -p cfc_granule --target wasm32-unknown-unknown --release)",
+        );
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
+        assert_eq!(&bytes[..4], b"\0asm", "not a wasm binary: {path}");
+        assert!(
+            bytes.len() > 1024,
+            "wasm is too small for the real granule ({path}: {} bytes)",
+            bytes.len()
+        );
+        (path, bytes)
+    }
+
+    /// Fill the ABI inputs, prediction error and epoch word.
+    fn seed_abi(session: &mut GranuleSession) -> Result<()> {
+        let mut inputs = Vec::with_capacity(INPUT_FLOATS * 4);
+        for value in [120.0f32, 1.0, 1.0, 0.9, 1.0] {
+            inputs.extend_from_slice(&value.to_le_bytes());
+        }
+        session.write_bytes(INPUT_OFFSET, &inputs)?;
+        session.write_bytes(ERROR_OFFSET, &0.2f32.to_le_bytes())?;
+        session.write_bytes(EPOCH_OFFSET, &0x00ab_cdefu32.to_le_bytes())?;
+        Ok(())
+    }
 
     #[test]
     fn compiles_to_cwasm_and_runs() {
@@ -150,50 +202,80 @@ mod tests {
         );
     }
 
-    /// Full-loop stub: obeys the tick ABI offsets (membrane 64, CA 72,
-    /// decision 80, counter 96).
-    const TICK_WAT: &str = r#"
-(module
-  (memory (export "memory") 1)
-  (func (export "layer1_granule_tick") (result i32)
-    (f32.store (i32.const 64) (f32.add (f32.load (i32.const 64)) (f32.const 1)))
-    (i32.store (i32.const 96) (i32.add (i32.load (i32.const 96)) (i32.const 1)))
-    (i32.store (i32.const 72) (i32.load (i32.const 96)))
-    (i32.store (i32.const 80) (i32.const 2))
-    (i32.const 2)))
-"#;
-
+    /// Real `cfc_granule.wasm` -> `.cwasm` -> six ticks of the WASM export
+    /// `layer1_granule_tick`. Five ticks, snapshot, new instance, restore, one
+    /// more tick must match a continuous six-tick run byte for byte.
     #[test]
-    fn cwasm_migration_after_five_ticks_continues_identically() {
+    fn real_cwasm_migration_after_five_ticks_continues_identically() {
+        let (path, wasm) = real_granule_wasm();
         let engine = engine().unwrap();
-        let cwasm = compile_to_cwasm(&engine, TICK_WAT.as_bytes()).unwrap();
+        let cwasm = compile_to_cwasm(&engine, &wasm).unwrap();
+        assert!(!cwasm.starts_with(b"\0asm"), "cwasm must be precompiled code");
         let module = load_cwasm(&engine, &cwasm).unwrap();
+        println!(
+            "real granule: {path} ({} wasm bytes -> {} cwasm bytes)",
+            wasm.len(),
+            cwasm.len()
+        );
 
-        // Reference: six ticks in one instance.
+        // Reference: six ticks of the WASM export in one instance.
         let mut reference = GranuleSession::instantiate(&engine, &module).unwrap();
+        seed_abi(&mut reference).unwrap();
+        let mut sixth = 0;
         for _ in 0..6 {
-            reference.tick(1.0).unwrap();
+            sixth = reference.tick(1.0).unwrap();
         }
         let expected = reference.save_state().unwrap();
 
-        // Migrating instance: five ticks, snapshot, new instance, restore, tick.
+        // The WASM function really ran the substrate: cells at 96 changed,
+        // the 128-byte chiral message at 224 is not empty.
+        let cells = reference.read_bytes(CELLS_OFFSET, crate::CELLS * 4).unwrap();
+        let message = reference.read_bytes(MESSAGE_OFFSET, MESSAGE_BYTES).unwrap();
+        assert!(!all_zero(&cells), "flow-Lenia cells at offset 96 are empty");
+        assert!(!all_zero(&message), "chiral message at offset 224 is empty");
+        assert_eq!(
+            reference.read_bytes(DECISION_OFFSET, 4).unwrap(),
+            sixth.to_le_bytes(),
+            "WASM decision must be in memory at offset 80"
+        );
+
+        // Migrating instance: five ticks, snapshot, destroy, rebuild, restore.
         let mut source = GranuleSession::instantiate(&engine, &module).unwrap();
+        seed_abi(&mut source).unwrap();
         for _ in 0..5 {
-            source.tick(1.0).unwrap();
+            assert_eq!(source.tick(1.0).unwrap(), 0, "healthy feed stays SILENCE");
         }
         let snapshot = source.save_state().unwrap();
+        assert_eq!(snapshot.len(), expected.len(), "linear memory size changed");
         drop(source);
 
         let mut restored = GranuleSession::instantiate(&engine, &module).unwrap();
         restored.restore_state(&snapshot).unwrap();
-        assert_eq!(restored.tick(1.0).unwrap(), 2);
+        let sixth_after_restore = restored.tick(1.0).unwrap();
         let after = restored.save_state().unwrap();
 
-        assert_eq!(after, expected, "restored memory must continue the same state");
-        let membrane = f32::from_le_bytes(after[64..68].try_into().unwrap());
-        let counter = i32::from_le_bytes(after[96..100].try_into().unwrap());
-        assert!((membrane - 6.0).abs() < 1e-6);
-        assert_eq!(counter, 6);
+        assert_eq!(sixth_after_restore, sixth);
+        assert_eq!(
+            after, expected,
+            "restored .cwasm memory must continue the same state byte for byte"
+        );
+        // Read back the two ABI windows from the migrated instance too.
+        assert_eq!(
+            restored.read_bytes(CELLS_OFFSET, crate::CELLS * 4).unwrap(),
+            cells
+        );
+        assert_eq!(
+            restored.read_bytes(MESSAGE_OFFSET, MESSAGE_BYTES).unwrap(),
+            message
+        );
+        let mut out = std::io::stdout();
+        let _ = writeln!(
+            out,
+            "migration ok: wasm={} bytes, cwasm={} bytes, memory={} bytes, ticks=5+1, decision={sixth}",
+            wasm.len(),
+            cwasm.len(),
+            after.len()
+        );
     }
 
     #[test]

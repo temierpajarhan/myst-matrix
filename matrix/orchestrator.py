@@ -70,14 +70,35 @@ def layer1_binary() -> str:
     return os.environ.get("LAYER1_BRIDGE") or os.path.join(HERE, "layer1", "target", "release", "layer1-bridge")
 
 
+def layer1_cwasm() -> str:
+    """Path to the precompiled granule (cfc_granule.wasm -> .cwasm)."""
+    return os.environ.get("LAYER1_CWASM") or os.path.join(
+        HERE, "layer1", "target", "release", "cfc_granule.cwasm")
+
+
 def layer1_available() -> bool:
     path = layer1_binary()
     return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
 
 
+# Set by --require-layer1: a missing bridge or .cwasm is then a hard error.
+REQUIRE_LAYER1 = False
+
+
+class Layer1Unavailable(RuntimeError):
+    """`--require-layer1` is set and the Layer 1 bridge cannot answer."""
+
+
 def layer1_call(op: str, timeout: int = 30, **kwargs):
-    """Soft bridge to the Layer 1 binary. Returns None (never raises) if absent."""
+    """Bridge to the Layer 1 binary.
+
+    Without `--require-layer1` a missing or failing binary returns None and the
+    caller falls back. With `--require-layer1` it raises Layer1Unavailable, so a
+    silent skip can never hide a broken integration.
+    """
     if not layer1_available():
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge is missing: {layer1_binary()}")
         return None
     cmd = [layer1_binary(), "--op", op]
     for key, value in kwargs.items():
@@ -86,18 +107,88 @@ def layer1_call(op: str, timeout: int = 30, **kwargs):
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except Exception as exc:
         log_event("layer1_bridge_error", op=op, error=str(exc)[:200])
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge --op {op}: {exc}") from exc
         return None
     payload = (proc.stdout or "").strip()
     if proc.returncode != 0:
-        log_event("layer1_bridge_failed", op=op, code=proc.returncode,
-                  error=(payload or proc.stderr or "")[:300])
+        error = (payload or proc.stderr or "")[:300]
+        log_event("layer1_bridge_failed", op=op, code=proc.returncode, error=error)
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge --op {op} exit {proc.returncode}: {error}")
         return None
     try:
         data = json.loads(payload or "{}")
     except ValueError:
         log_event("layer1_bridge_bad_json", op=op, raw=payload[:200])
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge --op {op} returned bad JSON: {payload[:200]}")
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge --op {op} returned {type(data).__name__}")
+        return None
+    if data.get("ok") is False:
+        if REQUIRE_LAYER1:
+            raise Layer1Unavailable(f"layer1-bridge --op {op}: {data.get('error')}")
+        return None
+    return data
+
+
+def layer1_selftest(node_id: str = "node-01") -> int:
+    """Call the compiled `layer1-bridge --op swarm-tick` and check both modes.
+
+    Healthy Layer 0 metrics must give SILENCE. Degraded metrics must give HANDOFF
+    with a new `gen` and a 128-byte chiral packet, and the DGM archive ledger must
+    receive one branch record.
+    """
+    workdir = tempfile.mkdtemp(prefix="layer1-selftest-")
+    archive = os.path.join(workdir, "dgm.jsonl")
+    checks = []
+
+    def check(name: str, condition: bool, detail) -> None:
+        checks.append({"check": name, "ok": bool(condition), "detail": detail})
+        print(json.dumps({"event": "layer1_selftest_check", "check": name,
+                          "ok": bool(condition), "detail": detail}), flush=True)
+
+    good = {"myst_quality": 1, "myst_nat": 1, "ocean_alive": 1,
+            "rpc_rtt_ms": 120, "loss_pct": 1, "ttl_left_s": 86400}
+    quiet = layer1_call("swarm-tick", input=json.dumps(good), node_id=node_id,
+                        dgm_archive=archive)
+    check("bridge_answers", quiet is not None, layer1_binary())
+    if quiet:
+        check("healthy_is_silence", quiet.get("mode") == "SILENCE", quiet.get("mode"))
+        check("healthy_is_quiet", not quiet.get("emit"), quiet.get("emit"))
+        check("healthy_keeps_gen", quiet.get("gen") == 1, quiet.get("gen"))
+
+    bad = {"myst_quality": 0, "myst_nat": 1, "ocean_alive": 0,
+           "rpc_rtt_ms": 1500, "loss_pct": 40, "ttl_left_s": 60}
+    handoff = layer1_call("swarm-tick", input=json.dumps(bad), node_id=node_id,
+                          dgm_archive=archive)
+    check("bridge_answers_degraded", handoff is not None, layer1_binary())
+    if handoff:
+        check("degraded_is_handoff", handoff.get("mode") == "HANDOFF", handoff.get("mode"))
+        check("gate_opened", bool((handoff.get("gate") or {}).get("opened")),
+              (handoff.get("gate") or {}).get("opened"))
+        check("gen_rotated", handoff.get("gen") == 2, handoff.get("gen"))
+        check("chiral_128_bytes", handoff.get("chiral_bytes") == 128, handoff.get("chiral_bytes"))
+        check("rlnc_ok", bool((handoff.get("rlnc") or {}).get("ok")),
+              (handoff.get("rlnc") or {}).get("ok"))
+
+    records = []
+    if os.path.isfile(archive):
+        with open(archive, "r", encoding="utf-8") as handle:
+            records = [json.loads(line) for line in handle if line.strip()]
+    check("dgm_archive_updated", len(records) == 1, len(records))
+    if records:
+        check("dgm_archive_has_handoff", records[-1].get("mode") == "HANDOFF",
+              records[-1].get("gen"))
+
+    failed = [item["check"] for item in checks if not item["ok"]]
+    print(json.dumps({"event": "layer1_selftest", "ok": not failed,
+                      "failed": failed, "bridge": layer1_binary(),
+                      "cwasm": layer1_cwasm(), "archive": archive}), flush=True)
+    return 0 if not failed else 1
 
 
 def log_event(event: str, **fields) -> None:
@@ -1970,11 +2061,26 @@ def main() -> int:
                     help="zero-balance mode: akash-console driver + SDK image, rotate every TRIAL_TTL_SECONDS")
     ap.add_argument("--dry-run", action="store_true",
                     help="validate configuration and print the plan without network calls")
+    ap.add_argument("--require-layer1", action="store_true",
+                    help="missing layer1-bridge or .cwasm is a hard error, not a silent skip")
+    ap.add_argument("--layer1-selftest", action="store_true",
+                    help="call layer1-bridge --op swarm-tick in both modes and exit")
     args = ap.parse_args()
 
     # ~/.env is the operator secret store; repo .env is optional. Existing env wins.
     load_env_file("~/.env")
     load_env_file(os.path.join(os.path.dirname(HERE), ".env"))
+
+    global REQUIRE_LAYER1
+    REQUIRE_LAYER1 = bool(args.require_layer1)
+    if args.require_layer1:
+        missing = [path for path in (layer1_binary(), layer1_cwasm())
+                   if not (os.path.isfile(path) and os.access(path, os.R_OK))]
+        if missing:
+            log_event("layer1_required_missing", missing=missing)
+            return 2
+    if args.layer1_selftest:
+        return layer1_selftest()
 
     cfg = Config(dry_run=args.dry_run)
     if args.slots:

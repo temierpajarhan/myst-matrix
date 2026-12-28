@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use biscuit_auth::builder::AuthorizerBuilder;
-use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, PublicKey};
+use biscuit_auth::{Algorithm, Biscuit, BlockBuilder, PrivateKey, PublicKey};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use umbral_pre::{
@@ -195,6 +195,19 @@ impl SlotAuthority {
 
     pub fn public_key(&self) -> PublicKey {
         self.public
+    }
+
+    /// Shared root key: two processes (issuer and verifier) rebuild the same
+    /// authority from one hex seed. No network call is needed.
+    pub fn from_root_hex(text: &str) -> Result<Self, Denied> {
+        let root = PrivateKey::from_bytes_hex(text.trim(), Algorithm::Ed25519).map_err(denied)?;
+        let public = root.public();
+        Ok(Self { root, public })
+    }
+
+    /// Hex seed of the root key, for the peer process.
+    pub fn root_hex(&self) -> String {
+        self.root.to_bytes_hex()
     }
 
     /// Issue a token for `(node_id, gen)` that expires at `now + ttl_secs`.
@@ -380,6 +393,19 @@ mod tests {
         assert!(authority.verify(&token, "node-01", 8, now + 10, &registry).is_err());
         // TTL.
         assert!(authority.verify(&token, "node-01", 7, now + 301, &registry).is_err());
+    }
+
+    #[test]
+    fn shared_root_hex_lets_a_second_process_verify_tokens() {
+        let issuer = SlotAuthority::new();
+        let verifier = SlotAuthority::from_root_hex(&issuer.root_hex()).unwrap();
+        let token = issuer.issue("nodeA", 2, 600, 4_900).unwrap();
+        let registry = RevocationRegistry::new();
+        assert!(verifier.verify(&token, "nodeA", 2, 5_000, &registry).is_ok());
+        // A rogue authority cannot sign for the shared root.
+        let rogue = SlotAuthority::new();
+        let forged = rogue.issue("nodeA", 2, 600, 4_900).unwrap();
+        assert!(verifier.verify(&forged, "nodeA", 2, 5_000, &registry).is_err());
     }
 
     #[test]

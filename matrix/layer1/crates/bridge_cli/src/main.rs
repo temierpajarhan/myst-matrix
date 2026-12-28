@@ -8,9 +8,12 @@
 //!   layer1-bridge --op umbral  --file bundle.bin
 //!   layer1-bridge --op cfc     --rtt 120 --loss 3 --rpc-ok 1 --nat 0.9 --quality 1
 //!   layer1-bridge --op swarm-tick --input '{"myst_quality":1,...}' --node-id node-01
+//!   layer1-bridge --op swarm-node --role a|b ... (P2P daemon, see `swarm_node`)
+//!   layer1-bridge --op granule-cwasm --file cfc_granule.wasm --out cfc_granule.cwasm
 //!   layer1-bridge --op all
 
 mod organism;
+mod swarm_node;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -18,7 +21,7 @@ use cfc_granule::Decision;
 use epoch_crypto::{blind_grant, EpochId, RevocationRegistry, SlotAuthority};
 use serde_json::json;
 
-fn arg(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn arg(args: &[String], name: &str) -> Option<String> {
     let mut iter = args.iter();
     while let Some(item) = iter.next() {
         if item == name {
@@ -31,7 +34,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn arg_f32(args: &[String], name: &str, default: f32) -> f32 {
+pub(crate) fn arg_f32(args: &[String], name: &str, default: f32) -> f32 {
     arg(args, name)
         .and_then(|value| value.parse::<f32>().ok())
         .unwrap_or(default)
@@ -43,7 +46,7 @@ fn arg_usize(args: &[String], name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn arg_u64(args: &[String], name: &str, default: u64) -> u64 {
+pub(crate) fn arg_u64(args: &[String], name: &str, default: u64) -> u64 {
     arg(args, name)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(default)
@@ -174,7 +177,30 @@ fn op_swarm_tick(args: &[String]) -> Result<serde_json::Value> {
     };
     let node_id = arg(args, "--node-id").unwrap_or_else(|| "node-01".to_string());
     let now = arg_u64(args, "--now", 1_000);
-    organism::swarm_tick(&text, &node_id, now)
+    let archive = arg(args, "--dgm-archive");
+    organism::swarm_tick(&text, &node_id, now, archive.as_deref())
+}
+
+/// Compile a real `cfc_granule.wasm` into a serialized `.cwasm` on disk.
+fn op_granule_cwasm(args: &[String]) -> Result<serde_json::Value> {
+    let wasm_path = arg(args, "--file")
+        .ok_or_else(|| anyhow!("--file <cfc_granule.wasm> is required"))?;
+    let wasm = std::fs::read(&wasm_path).with_context(|| format!("read {wasm_path}"))?;
+    if !wasm.starts_with(b"\0asm") {
+        return Err(anyhow!("{wasm_path} is not a wasm binary"));
+    }
+    let engine = cfc_granule::runner::engine()?;
+    let cwasm = cfc_granule::runner::compile_to_cwasm(&engine, &wasm)?;
+    let out = arg(args, "--out").unwrap_or_else(|| "cfc_granule.cwasm".to_string());
+    std::fs::write(&out, &cwasm).with_context(|| format!("write {out}"))?;
+    Ok(json!({
+        "ok": true,
+        "wasm": wasm_path,
+        "cwasm": out,
+        "wasm_bytes": wasm.len(),
+        "cwasm_bytes": cwasm.len(),
+        "digest": hex_digest(&cwasm),
+    }))
 }
 
 fn main() -> Result<()> {
@@ -186,6 +212,11 @@ fn main() -> Result<()> {
         "umbral" => op_umbral(&args),
         "cfc" => op_cfc(&args),
         "swarm-tick" | "swarm_tick" => op_swarm_tick(&args),
+        "granule-cwasm" | "granule_cwasm" => op_granule_cwasm(&args),
+        "swarm-node" | "swarm_node" => {
+            swarm_node::run(&args)?;
+            Ok(json!({"ok": true, "op": "swarm-node"}))
+        }
         "all" => (|| {
             let mut out = serde_json::Map::new();
             out.insert("rlnc".into(), op_rlnc(&args)?);

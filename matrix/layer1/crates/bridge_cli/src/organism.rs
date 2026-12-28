@@ -158,7 +158,7 @@ impl Claim {
     }
 }
 
-fn hex32(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex32(text: &str) -> Option<[u8; 32]> {
     let text = text.trim();
     if text.len() != 64 {
         return None;
@@ -309,7 +309,8 @@ impl Organism {
                 "opened": gate.opened(),
             },
             "emit": emit != Emit::StaySilent,
-            "chiral_b64_len": message.len(),
+            "chiral_bytes": message.len(),
+            "envelope_bytes": wire_len(&message, &token),
             "committed": hex(&self.committed),
         });
 
@@ -394,8 +395,15 @@ impl Organism {
             "revoked": retired,
         });
         out["envelope_b64"] = json!(base64_encode(&wire));
+        out["chiral_bytes"] = json!(message.len());
+        out["envelope_bytes"] = json!(wire.len());
         Ok(out)
     }
+}
+
+fn wire_len(message: &[u8; 128], token: &[u8]) -> usize {
+    // MAGIC 4 + id_len 1 + gen 8 + digest 32 + error 4 + tok_len 2 + token + chiral.
+    4 + 1 + 8 + 32 + 4 + 2 + token.len() + message.len()
 }
 
 fn round3(value: f32) -> f32 {
@@ -416,12 +424,40 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Entry point for `layer1-bridge --op swarm-tick --input <json>`.
-pub fn swarm_tick(input: &str, node_id: &str, now: u64) -> Result<Value> {
+pub fn swarm_tick(
+    input: &str,
+    node_id: &str,
+    now: u64,
+    dgm_archive: Option<&str>,
+) -> Result<Value> {
     let metrics = FeedMetrics::from_json(input)?;
     let claim = Claim::from_json(input);
     let mut organism = Organism::new(node_id);
     let mut out = organism.tick(&metrics, claim, now)?;
     out["node_id"] = json!(node_id);
+    if let (Some(path), Some("HANDOFF")) = (dgm_archive, out["mode"].as_str()) {
+        let record = json!({
+            "ts": now,
+            "node_id": node_id,
+            "gen": out["gen"],
+            "mode": out["mode"],
+            "accepted": out["dgm"]["accepted"],
+            "branches": out["dgm"]["branches"],
+            "score": out["dgm"]["best_score"],
+            "logic_ca": out["logic_ca"],
+            "chiral_bytes": out["chiral_bytes"],
+            "envelope_bytes": out["envelope_bytes"],
+        });
+        let line = serde_json::to_string(&record)?;
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open dgm archive {path}"))?;
+        writeln!(file, "{line}").with_context(|| format!("append dgm archive {path}"))?;
+        out["dgm_archive"] = json!(path);
+    }
     Ok(out)
 }
 

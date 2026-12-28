@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "matrix/layer1/**"
+      - "matrix/orchestrator.py"
       - ".github/workflows/layer1-ci.yml"
   workflow_dispatch:
 
@@ -14,10 +15,12 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # The migration test loads the real granule, never a WAT stub.
+  CFC_GRANULE_WASM: target/wasm32-unknown-unknown/release/cfc_granule.wasm
 
 jobs:
   layert1:
-    name: Layer 1 workspace (check, test, wasm)
+    name: Layer 1 workspace (check, test, wasm, P2P)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -56,14 +59,42 @@ jobs:
           cargo check -p cfc_granule --target wasm32-wasip1 --no-default-features
           cargo check -p cfc_granule --target wasm32-unknown-unknown --no-default-features
 
+      - name: Build the real cfc_granule.wasm (before any test that needs it)
+        run: |
+          cargo build -p cfc_granule --target wasm32-unknown-unknown --release --no-default-features
+          cargo build -p cfc_granule --target wasm32-wasip1 --release --no-default-features
+          GRANULE="target/wasm32-unknown-unknown/release/cfc_granule.wasm"
+          test -s "$GRANULE"
+          python3 - "$GRANULE" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert data[:4] == b"\0asm", "not a wasm binary"
+          assert len(data) > 1024, f"wasm too small: {len(data)} bytes"
+          print("real granule wasm ok:", len(data), "bytes")
+          PY
+          ls -l "$GRANULE"
+          sha256sum "$GRANULE"
+          cp "$GRANULE" "$RUNNER_TEMP/cfc_granule.wasm"
+          ls -l target/wasm32-wasip1/release/cfc_granule.wasm
+
+      - name: Build release bridge and precompile the real .cwasm
+        run: |
+          cargo build --release -p bridge_cli
+          ./target/release/layer1-bridge --op granule-cwasm \
+            --file target/wasm32-unknown-unknown/release/cfc_granule.wasm \
+            --out target/release/cfc_granule.cwasm
+          test -s target/release/cfc_granule.cwasm
+          cp target/release/cfc_granule.cwasm "$RUNNER_TEMP/cfc_granule.cwasm"
+          sha256sum target/release/cfc_granule.cwasm
+
       - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
         run: cargo test --workspace --all-targets -- --nocapture
 
-      - name: cargo test (full organism E2E, swarm gossip, cwasm migration)
+      - name: cargo test (full organism E2E, swarm gossip, real cwasm migration)
         run: |
+          cargo test -p cfc_granule --features host real_cwasm_migration -- --nocapture
           cargo test -p bridge_cli full_organism_e2e -- --nocapture
           cargo test -p swarm_gossip -- --nocapture
-          cargo test -p cfc_granule migration -- --nocapture
 
       - name: cargo test (flow-lenia mass + logic CA + ASAL/DGM, chiral commutator, epoch Pi)
         run: |
@@ -72,18 +103,20 @@ jobs:
           cargo test -p cfc_granule observe -- --nocapture
           cargo test -p qfhr_probe -- --nocapture
 
-      - name: Build release granule (.wasm)
-        run: |
-          cargo build -p cfc_granule --target wasm32-wasip1 --release --no-default-features
-          GRANULE="target/wasm32-wasip1/release/cfc_granule.wasm"
-          test -s "$GRANULE"
-          ls -l "$GRANULE"
-          cp "$GRANULE" "$RUNNER_TEMP/cfc_granule.wasm"
-          sha256sum "$RUNNER_TEMP/cfc_granule.wasm"
+      - name: Two-process iroh-gossip P2P test (Biscuit + gen+1 rotation)
+        run: python3 scripts/swarm_p2p.py --bridge target/release/layer1-bridge
 
-      - name: Upload granule artifact
+      - name: orchestrator.py -> layer1-bridge (--require-layer1, SILENCE and HANDOFF)
+        run: |
+          python3 ../orchestrator.py --require-layer1 --layer1-selftest
+          test -x target/release/layer1-bridge
+          test -s target/release/cfc_granule.cwasm
+
+      - name: Upload granule artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cfc-granule-wasm
-          path: ${{ runner.temp }}/cfc_granule.wasm
+          path: |
+            ${{ runner.temp }}/cfc_granule.wasm
+            ${{ runner.temp }}/cfc_granule.cwasm
           if-no-files-found: error
