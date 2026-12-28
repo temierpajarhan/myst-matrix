@@ -62,10 +62,9 @@ async fn run_async(args: &[String]) -> Result<()> {
 }
 
 async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
-    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
     let topic = topic_for_slot(&DIGEST, gen);
     let (sender, mut receiver) = net::join(gossip, topic, vec![]).await.map_err(|e| anyhow!(e))?;
-    let _ = tokio::time::timeout(JOIN_TIMEOUT, receiver.joined()).await;
+    println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
 
     // Wait for payload from plus.
     let payload = loop {
@@ -130,6 +129,7 @@ async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8
     let topic = topic_for_slot(&DIGEST, gen);
     let (sender, mut receiver) = net::join(gossip, topic, vec![peer]).await.map_err(|e| anyhow!(e))?;
     let _ = tokio::time::timeout(JOIN_TIMEOUT, receiver.joined()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     // Broadcast payload.
     let mut msg = b"P:".to_vec();
