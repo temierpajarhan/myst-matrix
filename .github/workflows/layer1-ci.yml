@@ -137,7 +137,7 @@ jobs:
           cargo test -p cfc_granule observe --release -- --nocapture
           cargo test -p qfhr_probe --release -- --nocapture
 
-      - name: cargo test (negative: graded coeffect rejection, reversible distill roundtrip/polarity, granule content address)
+      - name: "cargo test (negative: graded coeffect, reversible distill, granule content address)"
         run: |
           cargo test -p epoch_crypto graded_coeffect --release -- --nocapture
           cargo test -p epoch_crypto reversible_distill --release -- --nocapture
