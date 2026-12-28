@@ -141,6 +141,7 @@ class CryptoOnlySdlTest(unittest.TestCase):
         ocean_block = text.split("docker run -d --name ocean-node")[1].split("docker run -d --name urnetwork")[0]
         self.assertNotIn("NET_ADMIN", ocean_block)
         self.assertIn("--cap-drop ALL", ocean_block)
+        self.assertIn("--user node --entrypoint /usr/bin/dumb-init", ocean_block)
         self.assertNotIn("-p ", ocean_block)
         self.assertIn("/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases", ocean_block)
         self.assertIn("/opt/ocean.env", text)

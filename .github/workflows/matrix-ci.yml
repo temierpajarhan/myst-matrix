@@ -158,6 +158,10 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
+          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          echo "layer1 release asset: $LAYER1_ASSET"
           docker run -d --name nodeA --network e2e-net \
             --mount type=tmpfs,destination=/var/lib/mysterium-node,tmpfs-size=256m \
             --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
@@ -173,7 +177,8 @@ jobs:
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
-            -e LAYER1_BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz" \
+            -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
+            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -323,6 +328,9 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
+          LAYER1_ASSET="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
           printf '%s' "$STATE_KEY" > "$RUNNER_TEMP/state_key.txt"
           chmod 600 "$RUNNER_TEMP/state_key.txt"
           docker run -d --name nodeB --network e2e-net \
@@ -339,7 +347,8 @@ jobs:
             -e RPC_PROXY_CA_CERT="$CA_B64" \
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
-            -e LAYER1_BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz" \
+            -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
+            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -483,7 +492,10 @@ jobs:
       - name: Start ocean-node with --cap-drop ALL, sqlite and tmpfs 1777
         run: |
           KEY="0x$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+          # The image entrypoint does `gosu node`, which needs SETUID/SETGID;
+          # under --cap-drop ALL start as node and skip the gosu wrapper.
           docker run -d --name ocean-node \
+            --user node --entrypoint /usr/bin/dumb-init \
             --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /usr/src/app/databases:rw,size=256m,mode=1777 \
             -p 127.0.0.1:8000:8000 \

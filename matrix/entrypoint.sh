@@ -189,13 +189,30 @@ layer1_download() {
   mkdir -p "$_dir"
   _tgz="/tmp/layer1-release.tar.gz"
   log "downloading layer1 release from $LAYER1_BUNDLE_URL"
-  if curl -fsSL --retry 2 --max-time 180 "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
+  if [ -n "${LAYER1_BUNDLE_TOKEN:-}" ]; then
+    if curl -fsSL --retry 2 --max-time 180 \
+        -H "Authorization: Bearer $LAYER1_BUNDLE_TOKEN" \
+        -H "Accept: application/octet-stream" \
+        "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
+      _rc=0
+    else
+      _rc=$?
+    fi
+  else
+    if curl -fsSL --retry 2 --max-time 180 "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
+      _rc=0
+    else
+      _rc=$?
+    fi
+  fi
+  if [ "$_rc" = "0" ]; then
     tar -C "$_dir" -xzf "$_tgz" 2>/dev/null || true
     chmod +x "$_dir/layer1-bridge" 2>/dev/null || true
     rm -f "$_tgz"
     log "layer1 release unpacked into $_dir: $(ls "$_dir" 2>/dev/null | tr '\n' ' ')"
   else
-    log "WARNING: layer1 release download failed: $LAYER1_BUNDLE_URL"
+    rm -f "$_tgz"
+    log "WARNING: layer1 release download failed (curl rc=$_rc): $LAYER1_BUNDLE_URL"
   fi
 }
 

@@ -72,7 +72,9 @@ runcmd:
   # Shared RAM-backed root for all streams: myst state + ocean db + urnetwork jwt + logs.
   - mkdir -p /run/myst-tmpfs/myst /run/myst-tmpfs/ocean-db /run/myst-tmpfs/urnetwork /run/myst-tmpfs/bitping
   - mount -t tmpfs -o size=${tmpfs_size},mode=0700 tmpfs /run/myst-tmpfs || true
-  - chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork /run/myst-tmpfs/ocean-db
+  - chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork
+  # ocean-node runs as unprivileged user node (uid 1000); databases dir is 1777.
+  - chmod 1777 /run/myst-tmpfs/ocean-db
   # Oracle Ubuntu images ship an INPUT REJECT rule; insert node ports before it.
   - iptables -I INPUT 1 -p udp --dport 23000:23029 -j ACCEPT
   - iptables -I INPUT 1 -p tcp --dport 9000:9001 -j ACCEPT
@@ -99,6 +101,7 @@ runcmd:
   - >-
     docker run -d --name ocean-node --restart unless-stopped
     --network host
+    --user node --entrypoint /usr/bin/dumb-init
     --cap-drop ALL --security-opt no-new-privileges
     --env-file /opt/ocean.env
     --mount type=bind,source=/run/myst-tmpfs/ocean-db,destination=/usr/src/app/databases
