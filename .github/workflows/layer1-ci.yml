@@ -46,6 +46,16 @@ jobs:
           print("toolchain ok:", version)
           PY
 
+      # A debug build of wasmtime + iroh next to the release build fills the
+      # runner disk ("No space left on device"). Free the unused SDKs first.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h /
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -87,21 +97,23 @@ jobs:
           cp target/release/cfc_granule.cwasm "$RUNNER_TEMP/cfc_granule.cwasm"
           sha256sum target/release/cfc_granule.cwasm
 
+      # Tests reuse the release profile already built above, so the runner
+      # keeps one target dir instead of a second debug copy.
       - name: cargo test (rlnc loss, umbral, biscuit, wasmtime cwasm, iroh loopback)
-        run: cargo test --workspace --all-targets -- --nocapture
+        run: cargo test --workspace --all-targets --release -- --nocapture
 
       - name: cargo test (full organism E2E, swarm gossip, real cwasm migration)
         run: |
-          cargo test -p cfc_granule --features host real_cwasm_migration -- --nocapture
-          cargo test -p bridge_cli full_organism_e2e -- --nocapture
-          cargo test -p swarm_gossip -- --nocapture
+          cargo test -p cfc_granule --features host real_cwasm_migration --release -- --nocapture
+          cargo test -p bridge_cli full_organism_e2e --release -- --nocapture
+          cargo test -p swarm_gossip --release -- --nocapture
 
       - name: cargo test (flow-lenia mass + logic CA + ASAL/DGM, chiral commutator, epoch Pi)
         run: |
-          cargo test -p cfc_granule flow_lenia -- --nocapture
-          cargo test -p cfc_granule asal -- --nocapture
-          cargo test -p cfc_granule observe -- --nocapture
-          cargo test -p qfhr_probe -- --nocapture
+          cargo test -p cfc_granule flow_lenia --release -- --nocapture
+          cargo test -p cfc_granule asal --release -- --nocapture
+          cargo test -p cfc_granule observe --release -- --nocapture
+          cargo test -p qfhr_probe --release -- --nocapture
 
       - name: Two-process iroh-gossip P2P test (Biscuit + gen+1 rotation)
         run: python3 scripts/swarm_p2p.py --bridge target/release/layer1-bridge
@@ -112,6 +124,19 @@ jobs:
           test -x target/release/layer1-bridge
           test -s target/release/cfc_granule.cwasm
 
+      - name: cfc_state.bin continuity + meta-capsule + MetaActor /pulse (409 on old gen)
+        run: |
+          python3 scripts/meta_cycle.py \
+            --bridge target/release/layer1-bridge \
+            --cwasm target/release/cfc_granule.cwasm
+
+      - name: Package the prebuilt layer1 release bundle (no compiler on the worker)
+        run: |
+          BUNDLE="$RUNNER_TEMP/layer1-release-linux-amd64.tar.gz"
+          tar -C target/release -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm
+          ls -l "$BUNDLE"
+          sha256sum "$BUNDLE"
+
       - name: Upload granule artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -119,4 +144,11 @@ jobs:
           path: |
             ${{ runner.temp }}/cfc_granule.wasm
             ${{ runner.temp }}/cfc_granule.cwasm
+          if-no-files-found: error
+
+      - name: Upload layer1 release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer1-release-linux-amd64
+          path: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz
           if-no-files-found: error

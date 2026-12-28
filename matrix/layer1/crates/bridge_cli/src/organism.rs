@@ -14,6 +14,7 @@
 //! A healthy node stays silent: `Proof of Silence`.
 
 use anyhow::{anyhow, Context, Result};
+use cfc_granule::runner::GranuleSession;
 use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, MiniFlowLenia};
 use epoch_crypto::{blind_grant, state_pcd_digest, RevocationRegistry, SlotAuthority};
 use qfhr_probe::{ChiralCommutator, QFhrr4};
@@ -423,18 +424,106 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Continuous state of the compiled granule: the `.cwasm` code plus its saved
+/// linear memory. One file carries the CfC / flow-Lenia oscillator across a
+/// slot migration, the same way the keystore survives in the state bundle.
+pub struct GranuleMemory<'a> {
+    pub cwasm: &'a str,
+    pub state_file: &'a str,
+    pub ticks: usize,
+}
+
+/// Load the granule, restore its saved linear memory when there is one, run the
+/// requested number of `layer1_granule_tick` calls, then write the memory back.
+fn continue_granule(
+    memory: &GranuleMemory<'_>,
+    metrics: &FeedMetrics,
+    gen: u64,
+) -> Result<Value> {
+    let code = std::fs::read(memory.cwasm)
+        .with_context(|| format!("read cwasm {}", memory.cwasm))?;
+    let engine = cfc_granule::runner::engine()?;
+    let module = cfc_granule::runner::load_cwasm(&engine, &code)?;
+    let mut session = GranuleSession::instantiate(&engine, &module)?;
+
+    let mut restored = false;
+    if std::path::Path::new(memory.state_file).is_file() {
+        let snapshot = std::fs::read(memory.state_file)
+            .with_context(|| format!("read state {}", memory.state_file))?;
+        session.restore_state(&snapshot)?;
+        restored = true;
+    }
+
+    // Feed the same ABI the runner test uses: five f32 inputs + the epoch word.
+    let v = metrics.project();
+    let mut inputs = Vec::with_capacity(cfc_granule::INPUT_FLOATS * 4);
+    for value in [
+        v[3] as f32,
+        v[4] as f32,
+        u32::from(v[2] > 0) as f32,
+        u32::from(v[1] > 0) as f32,
+        v[0] as f32,
+    ] {
+        inputs.extend_from_slice(&value.to_le_bytes());
+    }
+    session.write_bytes(cfc_granule::INPUT_OFFSET, &inputs)?;
+    session.write_bytes(cfc_granule::EPOCH_OFFSET, &(gen as u32).to_le_bytes())?;
+
+    let ticks = memory.ticks.max(1);
+    let mut decision = 0i32;
+    for _ in 0..ticks {
+        decision = session.tick(1.0)?;
+    }
+
+    let state = session.save_state()?;
+    let message = session.read_bytes(cfc_granule::MESSAGE_OFFSET, cfc_granule::MESSAGE_BYTES)?;
+    let stored = session.read_bytes(cfc_granule::DECISION_OFFSET, 4)?;
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&stored[..4]);
+    let stored_decision = i32::from_le_bytes(raw);
+
+    // Atomic replace: a crash never leaves half a memory image on disk.
+    let tmp = format!("{}.tmp", memory.state_file);
+    if let Some(parent) = std::path::Path::new(memory.state_file).parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    std::fs::write(&tmp, &state).with_context(|| format!("write {tmp}"))?;
+    std::fs::rename(&tmp, memory.state_file)
+        .with_context(|| format!("rename state to {}", memory.state_file))?;
+
+    Ok(json!({
+        "cwasm": memory.cwasm,
+        "state_file": memory.state_file,
+        "memory_bytes": state.len(),
+        "restored": restored,
+        "ticks": ticks,
+        "decision": decision,
+        "decision_memory": stored_decision,
+        "message_b64": base64_encode(&message),
+        "message_bytes": message.len(),
+    }))
+}
+
 /// Entry point for `layer1-bridge --op swarm-tick --input <json>`.
 pub fn swarm_tick(
     input: &str,
     node_id: &str,
     now: u64,
     dgm_archive: Option<&str>,
+    granule: Option<&GranuleMemory<'_>>,
 ) -> Result<Value> {
     let metrics = FeedMetrics::from_json(input)?;
     let claim = Claim::from_json(input);
     let mut organism = Organism::new(node_id);
     let mut out = organism.tick(&metrics, claim, now)?;
     out["node_id"] = json!(node_id);
+    // The public identifier of this organism state (no secret material).
+    out["pcd_digest"] = out["committed"].clone();
+    if let Some(memory) = granule {
+        let gen = out["gen"].as_u64().unwrap_or(1);
+        out["granule"] = continue_granule(memory, &metrics, gen)?;
+    }
     if let (Some(path), Some("HANDOFF")) = (dgm_archive, out["mode"].as_str()) {
         let record = json!({
             "ts": now,

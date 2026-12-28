@@ -7,6 +7,7 @@ Usage:
   bundle.py recipient -> print age recipient derived from STATE_KEY
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,11 @@ import storage  # noqa: E402
 STATE_URL = os.environ.get("STATE_URL", "").strip()
 STATE_PUSH_URL = os.environ.get("STATE_PUSH_URL", "").strip()
 TMPFS_DIR = os.environ.get("TMPFS_DIR", "/var/lib/mysterium-node")
+# Linear memory of the CfC / Flow-Lenia granule (`cfc_state-*.bin`). It travels
+# inside the same age bundle as the keystore, so a slot keeps its oscillator
+# after a migration A -> B.
+LAYER1_STATE_DIR = os.environ.get("LAYER1_STATE_DIR", "").strip()
+LAYER1_BUNDLE_SUBDIR = ".layer1-state"
 
 EXCLUDES = [
     "./logs",
@@ -56,6 +62,43 @@ def _tar_zstd_unpack(src_tar_zst: str, dst_dir: str) -> None:
         raise RuntimeError(f"tar/zstd unpack failed (tar={tar_rc} zstd={zstd_rc})")
 
 
+def _layer1_state_names(src_dir: str) -> list:
+    try:
+        names = os.listdir(src_dir)
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names
+                  if name.startswith("cfc_state-") and name.endswith(".bin"))
+
+
+def _stash_layer1_state() -> None:
+    """Copy the granule memory into the bundle tree before packing."""
+    if not LAYER1_STATE_DIR:
+        return
+    names = _layer1_state_names(LAYER1_STATE_DIR)
+    if not names:
+        return
+    dest = os.path.join(TMPFS_DIR, LAYER1_BUNDLE_SUBDIR)
+    os.makedirs(dest, exist_ok=True)
+    for name in names:
+        shutil.copyfile(os.path.join(LAYER1_STATE_DIR, name), os.path.join(dest, name))
+    print(f"layer1 state stashed: {len(names)} file(s)", file=sys.stderr)
+
+
+def _restore_layer1_state() -> None:
+    """Copy the granule memory out of the bundle tree after unpacking."""
+    if not LAYER1_STATE_DIR:
+        return
+    src = os.path.join(TMPFS_DIR, LAYER1_BUNDLE_SUBDIR)
+    names = _layer1_state_names(src)
+    if not names:
+        return
+    os.makedirs(LAYER1_STATE_DIR, exist_ok=True)
+    for name in names:
+        shutil.copyfile(os.path.join(src, name), os.path.join(LAYER1_STATE_DIR, name))
+    print(f"layer1 state restored: {len(names)} file(s)", file=sys.stderr)
+
+
 def pull() -> int:
     if not STATE_URL:
         print("STATE_URL is not set; nothing to restore", file=sys.stderr)
@@ -69,6 +112,7 @@ def pull() -> int:
         storage.download(STATE_URL, enc)
         storage.decrypt(enc, tar_zst, identity)
         _tar_zstd_unpack(tar_zst, TMPFS_DIR)
+        _restore_layer1_state()
         print(f"state restored from {STATE_URL}", file=sys.stderr)
         return 0
     finally:
@@ -89,6 +133,7 @@ def push() -> int:
     fd2, enc = tempfile.mkstemp(prefix="state-", suffix=".age")
     os.close(fd2)
     try:
+        _stash_layer1_state()
         _tar_zstd_pack(TMPFS_DIR, tar_zst)
         storage.encrypt(tar_zst, enc, identity)
         dest = storage.upload(enc, STATE_PUSH_URL)

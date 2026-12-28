@@ -15,6 +15,8 @@ Features:
     reserve probe -> atomic handoff -> self-heal -> Gemini escalation.
 """
 import argparse
+import base64
+import binascii
 import json
 import os
 import shlex
@@ -23,6 +25,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -76,6 +79,17 @@ def layer1_cwasm() -> str:
         HERE, "layer1", "target", "release", "cfc_granule.cwasm")
 
 
+def layer1_state_dir() -> str:
+    """Directory that keeps the granule linear memory next to the slot data."""
+    return os.environ.get("LAYER1_STATE_DIR") or os.path.join(tempfile.gettempdir(), "myst-layer1")
+
+
+def layer1_state_file(node_id: str) -> str:
+    """Saved `cfc_state.bin` of one slot: CfC / Flow-Lenia oscillator memory."""
+    os.makedirs(layer1_state_dir(), exist_ok=True)
+    return os.path.join(layer1_state_dir(), f"cfc_state-{node_id}.bin")
+
+
 def layer1_available() -> bool:
     path = layer1_binary()
     return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
@@ -87,6 +101,150 @@ REQUIRE_LAYER1 = False
 
 class Layer1Unavailable(RuntimeError):
     """`--require-layer1` is set and the Layer 1 bridge cannot answer."""
+
+
+LAYER1_BUNDLE_MEMBERS = ("layer1-bridge", "cfc_granule.cwasm")
+
+
+def ensure_layer1_artifacts(url: str = "", dest_dir: str = "") -> dict:
+    """Download the prebuilt bridge + `.cwasm` so a clean VM needs no compiler.
+
+    Looks at the local paths first. Only when one of them is missing does it
+    fetch the release bundle from `LAYER1_BUNDLE_URL` (http/https/file).
+    """
+    binary = layer1_binary()
+    cwasm = layer1_cwasm()
+    if os.path.isfile(binary) and os.path.isfile(cwasm):
+        return {"ok": True, "binary": binary, "cwasm": cwasm, "downloaded": False}
+    url = (url or os.environ.get("LAYER1_BUNDLE_URL", "")).strip()
+    if not url:
+        raise Layer1Unavailable("no local layer1 binary/.cwasm and LAYER1_BUNDLE_URL is unset")
+    dest_dir = dest_dir or os.path.dirname(binary) or HERE
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, archive = tempfile.mkstemp(prefix="layer1-release-", suffix=".tar.gz")
+    os.close(fd)
+    try:
+        urllib.request.urlretrieve(url, archive)
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar.getmembers():
+                name = os.path.basename(member.name)
+                if name not in LAYER1_BUNDLE_MEMBERS or not member.isfile():
+                    continue
+                member.name = name
+                try:
+                    tar.extract(member, dest_dir, filter="data")
+                except TypeError:  # Python < 3.12 has no `filter` argument
+                    tar.extract(member, dest_dir)
+    finally:
+        try:
+            os.remove(archive)
+        except FileNotFoundError:
+            pass
+    if os.path.isfile(binary):
+        os.chmod(binary, 0o755)
+    if not os.path.isfile(binary) or not os.path.isfile(cwasm):
+        raise Layer1Unavailable(f"release bundle {url} did not provide {LAYER1_BUNDLE_MEMBERS}")
+    log_event("layer1_artifacts", binary=binary, cwasm=cwasm, downloaded=True, url=url)
+    return {"ok": True, "binary": binary, "cwasm": cwasm, "downloaded": True}
+
+
+# Only opaque, public fields may leave the node in a pulse or a meta-capsule.
+PUBLIC_PACKET_KEYS = ("gen", "pcd_digest", "mode", "node_id", "message_b64",
+                      "chiral_bytes")
+_SECRET_HINTS = ("secret", "token", "seed", "authority", "private", "password",
+                 "biscuit", "bearer ")
+
+
+def assert_public_packet(packet: dict) -> dict:
+    """Reject any field that is not on the public whitelist or looks secret."""
+    for key, value in packet.items():
+        if key not in PUBLIC_PACKET_KEYS:
+            raise ValueError(f"layer1 public packet has a non-public field {key!r}")
+        text = str(value)
+        if len(text) > 512:
+            raise ValueError(f"layer1 public field {key!r} is longer than 512 chars")
+        if key == "message_b64":
+            try:
+                raw = base64.b64decode(text, validate=True) if text else b""
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"layer1 message_b64 is not base64: {exc}") from exc
+            if raw and len(raw) != 128:
+                raise ValueError(f"layer1 message is {len(raw)} bytes, not 128")
+            continue
+        if any(hint in text.lower() for hint in _SECRET_HINTS):
+            raise ValueError(f"layer1 public field {key!r} looks like a secret")
+    return packet
+
+
+def layer1_public_packet(tick: dict, node_id: str = "") -> dict:
+    """`pcd_digest`, `gen` and the 128-byte chiral message of one tick."""
+    granule = tick.get("granule") or {}
+    packet = {
+        "gen": int(tick.get("gen") or 1),
+        "pcd_digest": str(tick.get("pcd_digest") or tick.get("committed") or ""),
+        "mode": str(tick.get("mode") or ""),
+        "node_id": str(tick.get("node_id") or node_id or ""),
+        "message_b64": str(granule.get("message_b64") or ""),
+        "chiral_bytes": int(tick.get("chiral_bytes") or granule.get("message_bytes") or 0),
+    }
+    return assert_public_packet(packet)
+
+
+def pulse_meta_actor(packet: dict, meta_actor_url: str = "", auth_token: str = "",
+                     timeout: int = 10) -> dict:
+    """POST the public packet to the MetaActor `meta-actor://` bus.
+
+    An old `gen` is refused by the actor with HTTP 409; the reply says so.
+    """
+    base = (meta_actor_url or os.environ.get("META_ACTOR_URL", "")).strip().rstrip("/")
+    if not base:
+        return {"ok": False, "skipped": True, "reason": "META_ACTOR_URL is unset"}
+    token = (auth_token or os.environ.get("ACTOR_AUTH_TOKEN", "")
+             or os.environ.get("META_ACTOR_TOKEN", "")).strip()
+    body = json.dumps(assert_public_packet(packet)).encode("utf-8")
+    req = urllib.request.Request(base + "/pulse", data=body, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            reply = resp.read().decode("utf-8", "replace")
+            return {"ok": True, "status": resp.status, "body": reply[:300]}
+    except urllib.error.HTTPError as exc:
+        reply = exc.read()[:300].decode("utf-8", "replace")
+        return {"ok": False, "status": exc.code, "stale": exc.code == 409, "body": reply}
+    except Exception as exc:  # noqa: BLE001 - a heartbeat must never crash the loop
+        return {"ok": False, "status": 0, "error": str(exc)[:200]}
+
+
+def publish_meta_capsule(packet: dict, target_url: str = "") -> dict:
+    """Build the Arweave-safe `meta-capsule/v1` header for the same packet.
+
+    With `META_CAPSULE_URL` (arweave://...) the header is uploaded; otherwise it
+    is only built, so a dry run stays offline.
+    """
+    assert_public_packet(packet)
+    header = storage.meta_capsule(
+        packet["gen"], packet["pcd_digest"],
+        bus_pointers={},
+        extra={"source": "layer1-granule", "mode": packet["mode"],
+               "message_b64": packet["message_b64"],
+               "chiral_bytes": packet["chiral_bytes"]},
+    )
+    result = {"ok": True, "bytes": len(header), "schema": "meta-capsule/v1"}
+    url = (target_url or os.environ.get("META_CAPSULE_URL", "")).strip()
+    if url:
+        fd, path = tempfile.mkstemp(prefix="meta-capsule-", suffix=".json")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(header)
+        try:
+            result["target"] = storage.upload(path, url)
+        finally:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    return result
 
 
 def layer1_call(op: str, timeout: int = 30, **kwargs):
@@ -144,7 +302,10 @@ def layer1_selftest(node_id: str = "node-01") -> int:
     """
     workdir = tempfile.mkdtemp(prefix="layer1-selftest-")
     archive = os.path.join(workdir, "dgm.jsonl")
+    state_file = os.path.join(workdir, "cfc_state.bin")
+    cwasm = layer1_cwasm()
     checks = []
+    first_memory = 0
 
     def check(name: str, condition: bool, detail) -> None:
         checks.append({"check": name, "ok": bool(condition), "detail": detail})
@@ -154,17 +315,45 @@ def layer1_selftest(node_id: str = "node-01") -> int:
     good = {"myst_quality": 1, "myst_nat": 1, "ocean_alive": 1,
             "rpc_rtt_ms": 120, "loss_pct": 1, "ttl_left_s": 86400}
     quiet = layer1_call("swarm-tick", input=json.dumps(good), node_id=node_id,
-                        dgm_archive=archive)
+                        dgm_archive=archive, cwasm=cwasm, state_file=state_file)
     check("bridge_answers", quiet is not None, layer1_binary())
     if quiet:
         check("healthy_is_silence", quiet.get("mode") == "SILENCE", quiet.get("mode"))
         check("healthy_is_quiet", not quiet.get("emit"), quiet.get("emit"))
         check("healthy_keeps_gen", quiet.get("gen") == 1, quiet.get("gen"))
+        granule = quiet.get("granule") or {}
+        first_memory = int(granule.get("memory_bytes") or 0)
+        check("granule_state_written", os.path.isfile(state_file) and first_memory > 0,
+              {"file": os.path.isfile(state_file), "bytes": first_memory})
+        check("granule_first_start_is_fresh", granule.get("restored") is False,
+              granule.get("restored"))
+        check("granule_message_128", granule.get("message_bytes") == 128,
+              granule.get("message_bytes"))
+        check("pcd_digest_is_public", len(str(quiet.get("pcd_digest") or "")) == 64,
+              len(str(quiet.get("pcd_digest") or "")))
+        try:
+            packet = layer1_public_packet(quiet, node_id)
+            check("public_packet_has_no_secrets", True,
+                  sorted(packet.keys()))
+        except ValueError as exc:
+            check("public_packet_has_no_secrets", False, str(exc))
+
+    # A second tick reads the same `cfc_state.bin`: the oscillator continues.
+    again = layer1_call("swarm-tick", input=json.dumps(good), node_id=node_id,
+                        cwasm=cwasm, state_file=state_file, ticks=2)
+    check("state_file_answers", again is not None, state_file)
+    if again:
+        granule = again.get("granule") or {}
+        check("state_file_restored", granule.get("restored") is True,
+              granule.get("restored"))
+        check("state_file_memory_kept", int(granule.get("memory_bytes") or 0) >= first_memory > 0,
+              {"now": granule.get("memory_bytes"), "before": first_memory})
+        check("state_file_two_ticks", granule.get("ticks") == 2, granule.get("ticks"))
 
     bad = {"myst_quality": 0, "myst_nat": 1, "ocean_alive": 0,
            "rpc_rtt_ms": 1500, "loss_pct": 40, "ttl_left_s": 60}
     handoff = layer1_call("swarm-tick", input=json.dumps(bad), node_id=node_id,
-                          dgm_archive=archive)
+                          dgm_archive=archive, cwasm=cwasm, state_file=state_file)
     check("bridge_answers_degraded", handoff is not None, layer1_binary())
     if handoff:
         check("degraded_is_handoff", handoff.get("mode") == "HANDOFF", handoff.get("mode"))
@@ -174,6 +363,13 @@ def layer1_selftest(node_id: str = "node-01") -> int:
         check("chiral_128_bytes", handoff.get("chiral_bytes") == 128, handoff.get("chiral_bytes"))
         check("rlnc_ok", bool((handoff.get("rlnc") or {}).get("ok")),
               (handoff.get("rlnc") or {}).get("ok"))
+        try:
+            packet = layer1_public_packet(handoff, node_id)
+            capsule = publish_meta_capsule(packet)
+            check("meta_capsule_built", capsule.get("schema") == "meta-capsule/v1",
+                  {"bytes": capsule.get("bytes"), "gen": packet["gen"]})
+        except (ValueError, RuntimeError) as exc:
+            check("meta_capsule_built", False, str(exc))
 
     records = []
     if os.path.isfile(archive):
@@ -1593,6 +1789,7 @@ class Orchestrator:
             "WEBDAV_PASS": self.cfg.webdav_pass,
             "BACKUP_INTERVAL": self.cfg.backup_interval,
             "MESH_NAME": self.cfg.mesh_name,
+            "LAYER1_STATE_DIR": layer1_state_dir(),
             "ALLOW_FREE_REG_FALLBACK": self.cfg.allow_free_reg_fallback,
             "UR_IMAGE": self.cfg.ur_image,
             "UR_JWT_B64": self.cfg.ur_jwt_b64,
@@ -1919,12 +2116,28 @@ class Orchestrator:
             "loss_pct": 0,
             "ttl_left_s": self.locks.ttl_remaining(slot.node_id),
         }
-        organism = layer1_call("swarm-tick", input=json.dumps(metrics), node_id=slot.node_id)
+        organism = layer1_call(
+            "swarm-tick", input=json.dumps(metrics), node_id=slot.node_id,
+            cwasm=layer1_cwasm(), state_file=layer1_state_file(slot.node_id))
         if organism and organism.get("ok"):
             out["swarm"] = organism.get("mode")
             out["swarm_gen"] = organism.get("gen")
             if organism.get("emit"):
                 out["swarm_emit"] = True
+            try:
+                packet = layer1_public_packet(organism, slot.node_id)
+            except ValueError as exc:
+                log_event("layer1_public_packet_rejected", node_id=slot.node_id,
+                          error=str(exc))
+            else:
+                out["layer1_gen"] = packet["gen"]
+                out["layer1_digest"] = packet["pcd_digest"][:16]
+                pulse = pulse_meta_actor(packet, self.cfg.meta_actor_url,
+                                         self.cfg.actor_auth_token)
+                out["meta_pulse"] = pulse.get("status", "skipped" if pulse.get("skipped") else 0)
+                if organism.get("emit"):
+                    capsule = publish_meta_capsule(packet)
+                    out["meta_capsule_bytes"] = capsule.get("bytes")
         return out
 
     def poll_slot(self, slot: Slot):
@@ -2074,6 +2287,11 @@ def main() -> int:
     global REQUIRE_LAYER1
     REQUIRE_LAYER1 = bool(args.require_layer1)
     if args.require_layer1:
+        try:
+            ensure_layer1_artifacts()
+        except Layer1Unavailable as exc:
+            log_event("layer1_required_missing", error=str(exc))
+            return 2
         missing = [path for path in (layer1_binary(), layer1_cwasm())
                    if not (os.path.isfile(path) and os.access(path, os.R_OK))]
         if missing:

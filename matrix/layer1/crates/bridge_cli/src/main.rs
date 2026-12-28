@@ -178,7 +178,24 @@ fn op_swarm_tick(args: &[String]) -> Result<serde_json::Value> {
     let node_id = arg(args, "--node-id").unwrap_or_else(|| "node-01".to_string());
     let now = arg_u64(args, "--now", 1_000);
     let archive = arg(args, "--dgm-archive");
-    organism::swarm_tick(&text, &node_id, now, archive.as_deref())
+    let state_file = arg(args, "--state-file");
+    let cwasm = arg(args, "--cwasm");
+    let ticks = arg_usize(args, "--ticks", 1).max(1);
+    let memory = match (state_file.as_deref(), cwasm.as_deref()) {
+        (Some(state_file), Some(cwasm)) => Some(organism::GranuleMemory {
+            cwasm,
+            state_file,
+            ticks,
+        }),
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(anyhow!("--state-file needs --cwasm <cfc_granule.cwasm>"))
+        }
+        (None, Some(_)) => {
+            return Err(anyhow!("--cwasm needs --state-file <cfc_state.bin>"))
+        }
+    };
+    organism::swarm_tick(&text, &node_id, now, archive.as_deref(), memory.as_ref())
 }
 
 /// Compile a real `cfc_granule.wasm` into a serialized `.cwasm` on disk.
