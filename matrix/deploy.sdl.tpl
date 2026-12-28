@@ -53,7 +53,7 @@ services:
     image: "{{LAYER1_IMAGE}}"
     env:
       - "NODE_ID={{NODE_ID}}"
-      - "OCEAN_HEALTH_URL=http://ocean:8000"
+      - "OCEAN_HEALTH_URL=http://ocean:8000,http://127.0.0.1:8000"
       - "CAPSULE_BUS={{CAPSULE_BUS}}"
       - "LAYER1_RELEASE_URL={{LAYER1_RELEASE_URL}}"
     command:
@@ -74,7 +74,7 @@ services:
         fi;
         while true; do
           if [ -x /tmp/layer1/layer1-bridge ] && [ -s /tmp/layer1/cfc_granule.cwasm ]; then
-            OCEAN=0; curl -sf "$OCEAN_HEALTH_URL/health" >/dev/null 2>&1 && OCEAN=1;
+            OCEAN=0; for U in $(echo "$OCEAN_HEALTH_URL" | tr ',' ' '); do if curl -sf --max-time 4 "$U/" 2>/dev/null | grep -q '"version"'; then OCEAN=1; break; fi; done;
             /tmp/layer1/layer1-bridge --op swarm-tick --node-id "$NODE_ID" --input "{\"myst_quality\":1,\"myst_nat\":1,\"ocean_alive\":$OCEAN,\"rpc_rtt_ms\":120,\"loss_pct\":1,\"ttl_left_s\":3600}" --state-file /tmp/layer1/cfc_state.bin --cwasm /tmp/layer1/cfc_granule.cwasm --wasm /tmp/layer1/cfc_granule.wasm >> /tmp/layer1/tick.jsonl 2>&1 || true;
           fi;
           sleep 30;

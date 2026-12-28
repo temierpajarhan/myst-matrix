@@ -130,16 +130,25 @@ def rpc_chain_id(url: str):
     return None
 
 
+OCEAN_STATUS_KEYS = ("version", "nodeId", "id", "providerAddress", "software")
+
+
+def ocean_bases(base: str = OCEAN_HEALTH_URL):
+    """Split `OCEAN_HEALTH_URL` on commas (e.g. http://ocean:8000,http://127.0.0.1:8000)."""
+    bases = [item.strip().rstrip("/") for item in (base or "").split(",") if item.strip()]
+    return bases or ["http://127.0.0.1:8000"]
+
+
 def ocean_health(base: str = OCEAN_HEALTH_URL) -> bool:
-    """Real ocean-node health probe on the local HTTP API (port 8000)."""
-    base = (base or "").strip().rstrip("/")
-    if not base:
-        return False
-    for path in ("/health", "/api/services/health", "/"):
+    """Real ocean-node health probe: `GET /` returns the node status JSON (v6.x)."""
+    for item in ocean_bases(base):
         try:
-            with urllib.request.urlopen(base + path, timeout=TIMEOUT) as resp:
-                if 200 <= resp.status < 400:
-                    return True
+            with urllib.request.urlopen(item + "/", timeout=TIMEOUT) as resp:
+                if not (200 <= resp.status < 300):
+                    continue
+                body = json.loads(resp.read() or b"{}")
+            if isinstance(body, dict) and any(key in body for key in OCEAN_STATUS_KEYS):
+                return True
         except Exception:
             continue
     return False

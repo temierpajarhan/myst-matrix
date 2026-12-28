@@ -173,6 +173,8 @@ jobs:
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
+            -e LAYER1_BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz" \
+            -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
       - name: Wait for nodeA identity and check port isolation
@@ -206,6 +208,53 @@ jobs:
             echo "4050 reachable on host"; exit 1
           fi
           echo "port 4050 is loopback-only inside nodeA"
+
+      - name: Verify live Holonomy in nodeA (layer1-latest download, cfc_state, holonomy-outbox.jsonl)
+        run: |
+          OUTBOX_OK=0
+          for i in $(seq 1 60); do
+            if docker exec nodeA test -s /var/lib/mysterium-node/holonomy-outbox.jsonl 2>/dev/null; then
+              OUTBOX_OK=1; break
+            fi
+            if ! docker inspect -f '{{.State.Running}}' nodeA | grep -q true; then
+              echo "nodeA exited early"; docker logs nodeA; exit 1
+            fi
+            sleep 2
+          done
+          docker logs nodeA 2>&1 | grep -E "layer1 release|holonomy loop started|layer1 holonomy|layer1 state" | head -20 || true
+          if [ "$OUTBOX_OK" != "1" ]; then
+            echo "no holonomy-outbox.jsonl in nodeA"
+            docker logs nodeA 2>&1 | tail -80
+            docker exec nodeA sh -c 'ls -la /var/lib/mysterium-node /var/lib/mysterium-node/layer1 2>&1' || true
+            exit 1
+          fi
+          docker exec -i nodeA sh -c 'ls -l /var/lib/mysterium-node/layer1 /var/lib/mysterium-node/ocean-db 2>&1'
+          docker exec -i nodeA python3 - <<'PY'
+          import base64, json, os, sys
+          def check(ok, msg):
+              print(("ok: " if ok else "FAIL: ") + msg)
+              if not ok:
+                  sys.exit(1)
+          state = "/var/lib/mysterium-node/layer1/cfc_state-node-01.bin"
+          size = os.path.getsize(state) if os.path.isfile(state) else 0
+          check(size > 0, "cfc_state-node-01.bin written by granule (%d bytes)" % size)
+          bridge = "/var/lib/mysterium-node/layer1/layer1-bridge"
+          check(os.path.isfile(bridge) and os.access(bridge, os.X_OK),
+                "layer1-bridge downloaded from layer1-latest release")
+          out = "/var/lib/mysterium-node/holonomy-outbox.jsonl"
+          lines = [json.loads(l) for l in open(out, encoding="utf-8") if l.strip()]
+          check(len(lines) >= 1, "holonomy-outbox.jsonl has %d packet(s)" % len(lines))
+          rec = lines[-1]
+          raw = base64.b64decode(rec.get("message_b64") or "")
+          check(len(raw) == 128, "packet message is 128 bytes (%d)" % len(raw))
+          check(rec.get("chiral_bytes") == 128, "chiral_bytes == 128")
+          digest = str(rec.get("pcd_digest") or "")
+          check(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+                "pcd_digest is 64 hex chars")
+          check(isinstance(rec.get("gen"), int) and rec["gen"] >= 1, "gen=%r" % rec.get("gen"))
+          check("iroh-gossip" in (rec.get("bus") or []), "capsule bus present: %s" % rec.get("bus"))
+          print("HOLONOMY_OUTBOX:", json.dumps(rec)[:300])
+          PY
 
       - name: Check KDF unlock semantics on nodeA
         env:
@@ -244,6 +293,10 @@ jobs:
               print("derived passphrase was rejected")
               sys.exit(1)
           PY
+
+      - name: Seed ocean-db marker in nodeA (must survive handoff in state-bundle.age)
+        run: |
+          docker exec nodeA sh -c 'printf "ocean-db-marker-%s\n" "$NODE_ID" > /var/lib/mysterium-node/ocean-db/ocean-db-marker.txt; cat /var/lib/mysterium-node/ocean-db/ocean-db-marker.txt'
 
       - name: Stop nodeA (SIGTERM gives final state push)
         run: |
@@ -286,6 +339,8 @@ jobs:
             -e RPC_PROXY_CA_CERT="$CA_B64" \
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
+            -e LAYER1_BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/layer1-latest/layer1-release-linux-amd64.tar.gz" \
+            -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
       - name: Verify nodeB identity equals nodeA and KDF unlock works
@@ -354,6 +409,19 @@ jobs:
               print("beneficiary-status endpoint:", exc.code)
           PY
 
+      - name: Verify Holonomy and ocean-db survived handoff nodeA -> WebDAV -> nodeB
+        run: |
+          docker logs nodeB 2>&1 | grep -E "state restored|layer1 state restored|layer1 release|holonomy loop started" | head -20 || true
+          docker exec -i nodeB sh -c '
+            set -e
+            test -s /var/lib/mysterium-node/layer1/cfc_state-node-01.bin
+            echo "cfc_state restored: $(wc -c < /var/lib/mysterium-node/layer1/cfc_state-node-01.bin) bytes"
+            grep -q "ocean-db-marker-node-01" /var/lib/mysterium-node/ocean-db/ocean-db-marker.txt
+            echo "ocean-db restored: $(cat /var/lib/mysterium-node/ocean-db/ocean-db-marker.txt)"
+          '
+          docker logs nodeB 2>&1 | grep -q "layer1 state restored"
+          echo "HANDOFF_OK: cfc_state + ocean-db survived A -> WebDAV -> B"
+
       - name: Smoke test myst-sdk-client image
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-sdk-client:${IMAGE_TAG}"
@@ -389,4 +457,94 @@ jobs:
         with:
           name: matrix-e2e-logs
           path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
+
+  ocean:
+    name: ocean-node live start (verified tag, cap-drop ALL, sqlite tmpfs)
+    runs-on: ubuntu-latest
+    env:
+      OCEAN_TAG: "6.2.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify ocean-node tag in Docker Hub registry (manifest only, no pull)
+        run: |
+          TAG="$OCEAN_TAG"
+          grep -q "DEFAULT_OCEAN_IMAGE = \"oceanprotocol/ocean-node:$TAG\"" matrix/orchestrator.py
+          TOKEN="$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:oceanprotocol/ocean-node:pull" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')"
+          ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+          for T in "$TAG" latest; do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" "https://registry-1.docker.io/v2/oceanprotocol/ocean-node/manifests/$T")"
+            echo "oceanprotocol/ocean-node:$T manifest HTTP $CODE"
+            test "$CODE" = "200"
+          done
+
+      - name: Start ocean-node with --cap-drop ALL, sqlite and tmpfs 1777
+        run: |
+          KEY="0x$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+          docker run -d --name ocean-node \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /usr/src/app/databases:rw,size=256m,mode=1777 \
+            -p 127.0.0.1:8000:8000 \
+            -e PRIVATE_KEY="$KEY" \
+            -e DB_TYPE=sqlite \
+            -e DB_PATH=/usr/src/app/databases \
+            -e ALLOWED_ADMINS='["0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"]' \
+            -e HTTP_API_PORT=8000 \
+            -e P2P_ENABLE_IPV4=true -e P2P_ENABLE_IPV6=false \
+            -e P2P_ipV4BindTcpPort=9000 -e P2P_ipV4BindWsPort=9001 \
+            -e P2P_ANNOUNCE_ADDRESSES='[]' \
+            -e RPCS='{"8453":{"rpc":"https://mainnet.base.org","chainId":8453,"network":"base","chunkSize":1000}}' \
+            -e PAYMENT_NETWORK=base \
+            -e PAYMENT_WALLET="$BENEFICIARY" \
+            -e INDEXER_NETWORKS='' \
+            "oceanprotocol/ocean-node:$OCEAN_TAG"
+
+      - name: Wait for live HTTP API :8000 and match probe.ocean_health()
+        run: |
+          OK=0
+          for i in $(seq 1 90); do
+            if curl -sf --max-time 5 http://127.0.0.1:8000/ -o "$RUNNER_TEMP/ocean-status.json"; then
+              OK=1; break
+            fi
+            if ! docker inspect -f '{{.State.Running}}' ocean-node | grep -q true; then
+              echo "ocean-node exited early"; docker logs ocean-node; exit 1
+            fi
+            sleep 3
+          done
+          if [ "$OK" != "1" ]; then
+            echo "ocean-node HTTP API :8000 did not answer"
+            docker logs ocean-node 2>&1 | tail -120
+            exit 1
+          fi
+          docker logs ocean-node 2>&1 | tail -30
+          docker exec ocean-node sh -c 'ls -la /usr/src/app/databases; test -w /usr/src/app/databases && touch /usr/src/app/databases/.write-test && echo DB_DIR_WRITABLE'
+          RUNNER_TEMP="$RUNNER_TEMP" python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "matrix")
+          import probe
+          body = json.loads(open(os.environ["RUNNER_TEMP"] + "/ocean-status.json").read())
+          keys = ("version", "nodeId", "id", "providerAddress", "software")
+          assert isinstance(body, dict) and any(k in body for k in keys), "unexpected GET / body"
+          print("OCEAN_NODE_STATUS: version=%r keys=%s" % (body.get("version"), sorted(body.keys())[:12]))
+          assert probe.ocean_health("http://127.0.0.1:8000"), "probe.ocean_health failed on live ocean-node"
+          assert not probe.ocean_health("http://127.0.0.1:1"), "probe.ocean_health must fail on dead port"
+          print("OCEAN_ALIVE_OK: 127.0.0.1:8000 GET / returned status JSON")
+          PY
+
+      - name: Collect ocean-node logs and clean up
+        if: always()
+        run: |
+          if docker inspect ocean-node >/dev/null 2>&1; then
+            docker logs ocean-node > "$RUNNER_TEMP/ocean-node.log" 2>&1 || true
+          fi
+          docker rm -f ocean-node >/dev/null 2>&1 || true
+
+      - name: Upload ocean-node logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocean-node-logs
+          path: ${{ runner.temp }}/ocean-node.log
           if-no-files-found: ignore

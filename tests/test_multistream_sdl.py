@@ -84,6 +84,10 @@ class CryptoOnlySdlTest(unittest.TestCase):
         self.assertIn("swarm-tick", joined)
         self.assertIn("cfc_granule.wasm", joined)
         self.assertIn("cfc_state.bin", joined)
+        self.assertIn("OCEAN_HEALTH_URL=http://ocean:8000,http://127.0.0.1:8000", joined)
+        self.assertIn("tr ',' ' '", joined)
+        self.assertIn("'version'", orchestrator.OCEAN_HEALTH_PY)
+        self.assertIn("split(',')", orchestrator.OCEAN_HEALTH_PY)
         self.assertEqual(doc["deployment"]["ocean"]["akash"]["count"], 1)
         self.assertEqual(doc["deployment"]["layer1"]["akash"]["count"], 1)
         pricing = doc["profiles"]["placement"]["akash"]["pricing"]

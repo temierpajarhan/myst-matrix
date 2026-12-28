@@ -163,17 +163,40 @@ PY
 
 ocean_health() {
   OCEAN_HEALTH_URL="$OCEAN_HEALTH_URL" python3 - <<'PY'
-import os, sys, urllib.request
-base = os.environ.get("OCEAN_HEALTH_URL", "http://127.0.0.1:8000").rstrip("/")
-for path in ("/health", "/api/services/health", "/"):
+import json, os, sys, urllib.request
+raw = os.environ.get("OCEAN_HEALTH_URL", "http://127.0.0.1:8000")
+bases = [b.strip().rstrip("/") for b in raw.split(",") if b.strip()] or ["http://127.0.0.1:8000"]
+keys = ("version", "nodeId", "id", "providerAddress", "software")
+for base in bases:
     try:
-        with urllib.request.urlopen(base + path, timeout=4) as r:
-            if 200 <= r.status < 400:
-                sys.exit(0)
+        with urllib.request.urlopen(base + "/", timeout=4) as r:
+            if not (200 <= r.status < 300):
+                continue
+            body = json.loads(r.read() or b"{}")
+        if isinstance(body, dict) and any(k in body for k in keys):
+            sys.exit(0)
     except Exception:
         continue
 sys.exit(1)
 PY
+}
+
+# Downloads the `layer1-latest` release into RAM (LAYER1_STATE_DIR) when
+# LAYER1_BUNDLE_URL is set: bridge + cfc_granule.wasm + cfc_granule.cwasm.
+layer1_download() {
+  [ -n "${LAYER1_BUNDLE_URL:-}" ] || return 0
+  _dir="$LAYER1_STATE_DIR"
+  mkdir -p "$_dir"
+  _tgz="/tmp/layer1-release.tar.gz"
+  log "downloading layer1 release from $LAYER1_BUNDLE_URL"
+  if curl -fsSL --retry 2 --max-time 180 "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
+    tar -C "$_dir" -xzf "$_tgz" 2>/dev/null || true
+    chmod +x "$_dir/layer1-bridge" 2>/dev/null || true
+    rm -f "$_tgz"
+    log "layer1 release unpacked into $_dir: $(ls "$_dir" 2>/dev/null | tr '\n' ' ')"
+  else
+    log "WARNING: layer1 release download failed: $LAYER1_BUNDLE_URL"
+  fi
 }
 
 # ---------- Holonomy: layer1-bridge + granule wasm + cfc_state in tmpfs ----------
@@ -708,8 +731,10 @@ trap cleanup TERM INT
 
 # ---------- Holonomy loop (layer1-bridge + granule in tmpfs) ----------
 HOLONOMY_PID=""
-if [ "${HOLONOMY_DISABLE:-0}" != "1" ] && layer1_bridge_path >/dev/null 2>&1; then
+if [ "${HOLONOMY_DISABLE:-0}" != "1" ] \
+    && { layer1_bridge_path >/dev/null 2>&1 || [ -n "${LAYER1_BUNDLE_URL:-}" ]; }; then
   (
+    layer1_download || true
     while true; do
       holonomy_tick || true
       sleep "${HOLONOMY_INTERVAL:-60}"
