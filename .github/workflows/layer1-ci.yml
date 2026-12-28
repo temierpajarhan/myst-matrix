@@ -16,7 +16,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   # The migration test loads the real granule, never a WAT stub.
-  CFC_GRANULE_WASM: target/wasm32-unknown-unknown/release/cfc_granule.wasm
+  CFC_GRANULE_WASM: ${{ github.workspace }}/matrix/layer1/target/wasm32-unknown-unknown/release/cfc_granule.wasm
 
 jobs:
   layert1:

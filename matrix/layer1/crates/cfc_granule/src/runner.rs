@@ -167,11 +167,22 @@ mod tests {
     /// Load the real `cfc_granule.wasm` built by CI. There is no WAT fallback:
     /// a missing or tiny stub module fails the test.
     fn real_granule_wasm() -> (String, Vec<u8>) {
-        let path = std::env::var("CFC_GRANULE_WASM").expect(
+        let raw = std::env::var("CFC_GRANULE_WASM").expect(
             "CFC_GRANULE_WASM must point at the real cfc_granule.wasm \
              (cargo build -p cfc_granule --target wasm32-unknown-unknown --release)",
         );
-        let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("read {path}: {err}"));
+        // A relative path may be written against the workspace root, while
+        // cargo runs tests from the crate directory.
+        let from_crate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(&raw);
+        let candidate = if std::path::Path::new(&raw).is_file() {
+            std::path::PathBuf::from(&raw)
+        } else {
+            from_crate
+        };
+        let path = candidate.display().to_string();
+        let bytes = std::fs::read(&candidate).unwrap_or_else(|err| panic!("read {path}: {err}"));
         assert_eq!(&bytes[..4], b"\0asm", "not a wasm binary: {path}");
         assert!(
             bytes.len() > 1024,
