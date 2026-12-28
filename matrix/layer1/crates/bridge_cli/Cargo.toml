@@ -15,6 +15,7 @@ base64.workspace = true
 cfc_granule = { path = "../cfc_granule", features = ["host"] }
 epoch_crypto = { path = "../epoch_crypto" }
 iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
+iroh-gossip.workspace = true
 qfhr_probe = { path = "../qfhr_probe" }
 rlnc-simdx.workspace = true
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
