@@ -1,8 +1,0 @@
-[
-  { "id": "ai-studio-turn8", "who": "agent", "status": "pending", "title": "Отправить «ЕЩЕ дальше» в AI Studio, забрать ответ, внести новые пункты в OPPORTUNITIES.md" },
-  { "id": "grass-wallet", "who": "agent", "status": "pending", "title": "Grass: проверить страницу Wallet (Solana) и привязать кошелёк для выплат, когда техобслуживание закончится" },
-  { "id": "myst-payout", "who": "auto", "status": "pending", "title": "MystNodes: следить за Claimable и MYST на 0xDA22…5D5 (26.12 подтверждена выплата 0.13715 MYST, tx 0x5612e9e1…f0863); при 5 MYST проверить выплату" },
-  { "id": "grass-tiers", "who": "auto", "status": "pending", "title": "Grass: копить Uptime Points до 20 (Tier II) и проверять Rewards/CLAIM" },
-  { "id": "paidsay-bountura", "who": "agent", "status": "pending", "title": "Проверить PaidSay (105) и Bountura (106) по PROCESS.md, затем следующие доступные источники" },
-  { "id": "balances", "who": "auto", "status": "pending", "title": "Проверять балансы 18 сетей + G$ и сообщать о поступлении" }
-]
