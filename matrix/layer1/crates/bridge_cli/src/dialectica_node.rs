@@ -78,10 +78,10 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
                 let data = msg.content.to_vec();
                 if data.starts_with(b"P:") {
                     let rest = &data[2..];
-                    // Format: granule_id (73 chars) + payload
-                    if rest.len() >= 73 {
-                        let g = String::from_utf8_lossy(&rest[..73]).to_string();
-                        break (Some(g), rest[73..].to_vec());
+                    // Format: granule_id + null + payload
+                    if let Some(pos) = rest.iter().position(|&b| b == 0) {
+                        let g = String::from_utf8_lossy(&rest[..pos]).to_string();
+                        break (Some(g), rest[pos + 1..].to_vec());
                     } else {
                         break (None, rest.to_vec());
                     }
@@ -104,7 +104,7 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
     // Verify incoming granule_id against our own wasm granule.
     if let Some(ref expected) = wasm_granule {
         if let Some(ref incoming) = incoming_granule {
-            if incoming != expected {
+            if incoming.trim() != expected.trim() {
                 bail!("granule mismatch: incoming {} != expected {}", incoming, expected);
             }
         }
@@ -173,9 +173,10 @@ async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8
     // Let the mesh settle.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Broadcast payload with granule_id prefix.
+    // Broadcast payload with granule_id prefix (null-delimited).
     let mut msg = b"P:".to_vec();
     msg.extend_from_slice(granule.as_bytes());
+    msg.push(0u8);
     msg.extend_from_slice(&distilled);
     sender.broadcast(msg.into()).await.map_err(|e| anyhow!(e.to_string()))?;
 
