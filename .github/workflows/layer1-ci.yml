@@ -228,6 +228,22 @@ jobs:
           print("ARWEAVE_PACK_OK", len(out), "bytes <= 100KiB, granule:// verified")
           PY
 
+      - name: Serial swarm-seed (3 children, Arweave granule, profiles, phi_i, iroh-gossip + dialectica-node)
+        run: |
+          python3 scripts/swarm_seed_ci.py \
+            --bridge target/release/layer1-bridge \
+            --cwasm target/release/cfc_granule.cwasm \
+            --url https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4 \
+            --expected granule://851812086d292c34a37b0b410fba27062e5e0a40cce5cecd47caa8e668850b81
+          echo "SWARM_SEED_GOSSIP_VERIFY"
+          python3 scripts/swarm_p2p.py --bridge target/release/layer1-bridge
+          echo "SWARM_SEED_DIALECTICA_VERIFY"
+          timeout 90s python3 scripts/dialectica_node_p2p.py \
+            --bridge target/release/layer1-bridge \
+            --text "swarm-seed-capsule" --gen 3 \
+            --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm
+          echo "SWARM_SEED_P2P_OK"
+
       - name: Two-process iroh-gossip P2P test (Biscuit + gen+1 rotation)
         run: python3 scripts/swarm_p2p.py --bridge target/release/layer1-bridge
 

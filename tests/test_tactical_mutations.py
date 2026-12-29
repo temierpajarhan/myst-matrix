@@ -130,26 +130,95 @@ class TestOneIpOneMyst(unittest.TestCase):
 class TestMystServicesProfile(unittest.TestCase):
     def test_full_cone_low_jitter(self):
         s = orchestrator.select_myst_services("full_cone", 10.0, False)
-        self.assertEqual(s, "wireguard,data_transfer,scraping")
+        self.assertEqual(s, "scraping,data_transfer,dvpn,wireguard,monitoring")
+
+    def test_split_socket_full_profile(self):
+        s = orchestrator.select_myst_services("symmetric", 10.0, False,
+                                              has_net_admin=True, split_socket=True)
+        self.assertEqual(s, "scraping,data_transfer,dvpn,wireguard,monitoring")
 
     def test_high_jitter_degrades(self):
         s = orchestrator.select_myst_services("full_cone", 100.0, False)
-        self.assertIn("data_transfer", s)
-        self.assertIn("scraping", s)
+        self.assertEqual(s, "scraping,data_transfer,monitoring")
         self.assertNotIn("wireguard", s)
+        self.assertNotIn("dvpn", s)
 
-    def test_symmetric_degrades(self):
-        s = orchestrator.select_myst_services("symmetric", 10.0, False)
-        self.assertNotIn("wireguard", s)
+    def test_udp_loss_degrades(self):
+        s = orchestrator.select_myst_services("full_cone", 10.0, False, udp_loss_pct=8.0)
+        self.assertEqual(s, "scraping,data_transfer,monitoring")
+
+    def test_symmetric_without_net_admin_degrades(self):
+        s = orchestrator.select_myst_services("symmetric", 10.0, False,
+                                              has_net_admin=False)
+        self.assertEqual(s, "scraping,data_transfer,monitoring")
 
     def test_safe_exit(self):
         s = orchestrator.select_myst_services("full_cone", 10.0, True)
-        self.assertEqual(s, "data_transfer,scraping")
+        self.assertEqual(s, "scraping,data_transfer,monitoring")
 
     def test_supported_services_filter(self):
-        s = orchestrator.select_myst_services("full_cone", 10.0, False, supported={"data_transfer", "scraping"})
-        self.assertEqual(s, "wireguard,data_transfer,scraping".replace("wireguard,", "") if False else s)
+        s = orchestrator.select_myst_services("full_cone", 10.0, False,
+                                              supported={"data_transfer", "scraping"})
+        self.assertEqual(s, "scraping,data_transfer")
         self.assertNotIn("vless", s)
+
+    def test_market_prices_and_dgm_override(self):
+        p = orchestrator.myst_market_prices({}, {})
+        self.assertEqual(p["cli"], ["--payment.price-gib=0.1", "--payment.price-hour=6e-05"])
+        p2 = orchestrator.myst_market_prices({}, {"price_gib": "0.12", "price_hour": "7e-05"})
+        self.assertIn("--payment.price-gib=0.12", p2["cli"])
+        self.assertIn("--payment.price-hour=7e-05", p2["cli"])
+
+    def test_demand_supply_profiles(self):
+        full = orchestrator.swarm_profile_for_env(
+            {"NAT_MODE": "full_cone", "HAS_NET_ADMIN": "1", "CPU_CORES": "4", "RAM_MB": "8192"})
+        self.assertEqual(full["myst_services"],
+                         "scraping,data_transfer,dvpn,wireguard,monitoring")
+        self.assertFalse(full["split_socket"])
+        sym = orchestrator.swarm_profile_for_env(
+            {"NAT_MODE": "symmetric", "HAS_NET_ADMIN": "1", "CPU_CORES": "4", "RAM_MB": "8192"})
+        self.assertTrue(sym["split_socket"])
+        host = orchestrator.swarm_profile_for_env(
+            {"NAT_MODE": "full_cone", "CPU_CORES": "2", "RAM_MB": "4096"})
+        self.assertTrue(host["ocean"])
+        self.assertTrue(host["relay"])
+        self.assertEqual(host["flavor"], "IrohRelay")
+
+    def test_live_swarm_serialization(self):
+        orchestrator.ACTIVE_MYST_IPS.clear()
+        seeded = [{"child": c, "child_pcd_digest": "ab" * 32,
+                   "phi_i": 1.0 + i, "hkdf_isolated": True,
+                   "biscuit_isolated": True, "coeffect_budget": {"budget_ok": True}}
+                  for i, c in enumerate(["node-02", "node-03", "node-04"])]
+        with patch("orchestrator.download_verify_granule",
+                   return_value={"ok": True, "wasm": "", "granule_id": orchestrator.DEFAULT_GRANULE_ID}), \
+             patch("orchestrator.layer1_call", return_value={"ok": True, "children": seeded}), \
+             patch("orchestrator.pulse_meta_actor", return_value={"skipped": True}):
+            out = orchestrator.swarm_seed("node-01", "node-02,node-03,node-04",
+                                          state_dir="/tmp/swarm-seed-test",
+                                          targets="ssh://10.0.0.2,docker:local,akash:crypto",
+                                          live_swarm=True,
+                                          envs={"node-02": {"NAT_MODE": "full_cone"},
+                                                "node-03": {"NAT_MODE": "symmetric"},
+                                                "node-04": {"NAT_MODE": "full_cone", "CPU_CORES": 2, "RAM_MB": 4096}})
+        text = json.dumps(out)
+        self.assertIn('"live_swarm": true', text)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["targets"]), 3)
+        self.assertTrue(all(t["sysctl"] for t in out["targets"]))
+        self.assertEqual(out["profiles"]["node-02"]["myst_services"],
+                         "scraping,data_transfer,dvpn,wireguard,monitoring")
+        self.assertTrue(out["profiles"]["node-03"]["split_socket"])
+        self.assertTrue(out["profiles"]["node-04"]["ocean"])
+        self.assertIn("meta_pulse", out["targets"][0])
+
+    def test_entrypoint_full_profile_and_prices(self):
+        with open(os.path.join(ROOT, "matrix", "entrypoint.sh"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("scraping data_transfer dvpn wireguard monitoring", src)
+        self.assertIn("scraping data_transfer monitoring", src)
+        self.assertIn("--payment.price-gib", src)
+        self.assertIn("--payment.price-hour", src)
 
 
 class TestSplitSocketRules(unittest.TestCase):

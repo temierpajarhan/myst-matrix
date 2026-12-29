@@ -369,6 +369,177 @@ impl ChiralCommutator {
     }
 }
 
+/// Full five-channel reward profile of myst:1.43.8.
+pub const MYST_FULL_SERVICES: &str = "scraping,data_transfer,dvpn,wireguard,monitoring";
+/// Safe profile: no open exit traffic (high jitter, UDP loss or MYST_SAFE_EXIT).
+pub const MYST_SAFE_SERVICES: &str = "scraping,data_transfer,monitoring";
+
+/// `W_supply`: what this host can really provide.
+#[derive(Debug, Clone)]
+pub struct SupplyW {
+    pub nat_mode: String,
+    pub sysctl_ok: bool,
+    pub split_socket: bool,
+    pub unique_ip: bool,
+    pub has_net_admin: bool,
+    pub cpu_cores: f32,
+    pub ram_mb: f32,
+    pub safe_exit: bool,
+    pub high_jitter: bool,
+    pub bad_subnets: Vec<String>,
+}
+
+impl Default for SupplyW {
+    fn default() -> Self {
+        Self {
+            nat_mode: "full_cone".to_string(),
+            sysctl_ok: true,
+            split_socket: false,
+            unique_ip: true,
+            has_net_admin: true,
+            cpu_cores: 2.0,
+            ram_mb: 2048.0,
+            safe_exit: false,
+            high_jitter: false,
+            bad_subnets: Vec::new(),
+        }
+    }
+}
+
+impl SupplyW {
+    pub fn ready(&self) -> bool {
+        self.sysctl_ok && self.unique_ip && self.has_net_admin
+    }
+
+    pub fn ocean_capable(&self) -> bool {
+        self.unique_ip && self.cpu_cores >= 2.0 && self.ram_mb >= 2048.0
+    }
+
+    pub fn phases(&self, qf: &QFhrr4) -> Vec<u8> {
+        let bad = if self.bad_subnets.is_empty() {
+            "none".to_string()
+        } else {
+            self.bad_subnets.join("+")
+        };
+        qf.from_seed(&format!(
+            "supply:nat={}:sysctl={}:split={}:unique={}:netadmin={}:cpu={:.1}:ram={:.0}:safe={}:jitter={}:bad={}",
+            self.nat_mode, self.sysctl_ok, self.split_socket, self.unique_ip,
+            self.has_net_admin, self.cpu_cores, self.ram_mb, self.safe_exit,
+            self.high_jitter, bad
+        ))
+    }
+
+    pub fn bad_subnet_resonance(&self, qf: &QFhrr4, shadow: &ShadowMemory) -> f32 {
+        if self.bad_subnets.is_empty() {
+            return 0.0;
+        }
+        self.bad_subnets
+            .iter()
+            .map(|subnet| shadow.resonance(&qf.from_seed(&format!("bad-subnet:{subnet}"))))
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Chiral resonance `commute(K, W_supply, F_demand)` -> profile.
+    pub fn resonate(
+        &self,
+        demand: &DemandF,
+        commutator: &ChiralCommutator,
+        key: &[u8],
+        shadow: &ShadowMemory,
+    ) -> ResonanceDecision {
+        let qf = commutator.qfhrr();
+        let w = self.phases(qf);
+        let f = demand.phases(qf);
+        let state = commutator.commute(key, &w, &f);
+        let recovered = commutator.extract_axis2(&state, key, &w);
+        let fit = qf.similarity(&recovered, &f).max(0.0);
+        let direct = (qf.similarity(&w, &f) + 1.0) * 0.5;
+        let shadow_penalty = self.bad_subnet_resonance(qf, shadow);
+        let resonance = (fit * 0.4 + direct * 0.4 + (1.0 - shadow_penalty) * 0.2)
+            .clamp(0.0, 1.0);
+        let split = self.has_net_admin
+            && (self.split_socket || self.nat_mode != "full_cone");
+        let full = self.ready()
+            && !self.safe_exit
+            && !self.high_jitter
+            && (self.nat_mode == "full_cone" || split);
+        let myst_services = if full {
+            MYST_FULL_SERVICES
+        } else {
+            MYST_SAFE_SERVICES
+        };
+        let ocean = self.ocean_capable() && demand.ocean_compute >= 0.5;
+        let relay = self.ready()
+            && (!self.unique_ip || demand.iroh_relay >= 0.5 || ocean || split);
+        let flavor = if relay { "IrohRelay" } else { "WireGuard" };
+        let packed = pack(&state);
+        ResonanceDecision {
+            myst_services: myst_services.to_string(),
+            ocean,
+            split_socket: split,
+            relay,
+            flavor: flavor.to_string(),
+            resonance: round3(resonance),
+            supply_demand: round3(((qf.similarity(&w, &f) + 1.0) * 0.5).clamp(0.0, 1.0)),
+            demand_recovered: qf.similarity(&recovered, &f) > 0.999,
+            shadow_penalty: round3(shadow_penalty),
+            commute_128: packed[..PACKED_BYTES].to_vec(),
+        }
+    }
+}
+
+/// `F_demand`: what external networks ask from this node right now.
+#[derive(Debug, Clone)]
+pub struct DemandF {
+    pub p2p_wireguard: f32,
+    pub partner_dvpn: f32,
+    pub b2b_scraping: f32,
+    pub b2b_data_transfer: f32,
+    pub ocean_compute: f32,
+    pub iroh_relay: f32,
+}
+
+impl Default for DemandF {
+    fn default() -> Self {
+        Self {
+            p2p_wireguard: 0.6,
+            partner_dvpn: 0.7,
+            b2b_scraping: 0.5,
+            b2b_data_transfer: 0.5,
+            ocean_compute: 0.0,
+            iroh_relay: 0.3,
+        }
+    }
+}
+
+impl DemandF {
+    pub fn phases(&self, qf: &QFhrr4) -> Vec<u8> {
+        qf.from_seed(&format!(
+            "demand:wireguard={:.2}:dvpn={:.2}:scraping={:.2}:data_transfer={:.2}:ocean={:.2}:iroh_relay={:.2}",
+            self.p2p_wireguard, self.partner_dvpn, self.b2b_scraping,
+            self.b2b_data_transfer, self.ocean_compute, self.iroh_relay
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResonanceDecision {
+    pub myst_services: String,
+    pub ocean: bool,
+    pub split_socket: bool,
+    pub relay: bool,
+    pub flavor: String,
+    pub resonance: f32,
+    pub supply_demand: f32,
+    pub demand_recovered: bool,
+    pub shadow_penalty: f32,
+    pub commute_128: Vec<u8>,
+}
+
+fn round3(value: f32) -> f32 {
+    (value * 1000.0).round() / 1000.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +638,36 @@ mod tests {
         let r_healthy = shadow.resonance(&healthy);
         assert!(r_failed >= r_healthy,
                 "failed profile should resonate more than healthy one");
+    }
+
+    #[test]
+    fn demand_supply_resonance_selects_profiles() {
+        let cc = ChiralCommutator::from_epoch(b"epoch:demand-supply");
+        let qf = cc.qfhrr();
+        let k = qf.from_seed("epoch:1:node-02");
+        let shadow = ShadowMemory::new(DEFAULT_DIM);
+        let full = SupplyW::default();
+        let choice = full.resonate(&DemandF::default(), &cc, &k, &shadow);
+        assert_eq!(choice.myst_services, MYST_FULL_SERVICES);
+        assert!(choice.demand_recovered);
+        assert!(choice.resonance > 0.0);
+        assert_eq!(choice.commute_128.len(), PACKED_BYTES);
+
+        let symmetric = SupplyW { nat_mode: "symmetric".to_string(), ..SupplyW::default() };
+        let split = symmetric.resonate(&DemandF::default(), &cc, &k, &shadow);
+        assert!(split.split_socket);
+        assert_eq!(split.myst_services, MYST_FULL_SERVICES);
+
+        let safe = SupplyW { safe_exit: true, ..SupplyW::default() };
+        let safe_choice = safe.resonate(&DemandF::default(), &cc, &k, &shadow);
+        assert_eq!(safe_choice.myst_services, MYST_SAFE_SERVICES);
+
+        let hosting = SupplyW { cpu_cores: 2.0, ram_mb: 4096.0, ..SupplyW::default() };
+        let demand = DemandF { ocean_compute: 1.0, iroh_relay: 1.0, ..DemandF::default() };
+        let hosting_choice = hosting.resonate(&demand, &cc, &k, &shadow);
+        assert!(hosting_choice.ocean);
+        assert!(hosting_choice.relay);
+        assert_eq!(hosting_choice.flavor, "IrohRelay");
     }
 
     #[test]

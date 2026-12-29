@@ -11,6 +11,7 @@
 //!   layer1-bridge --op swarm-node --role a|b ... (P2P daemon, see `swarm_node`)
 //!   layer1-bridge --op granule-cwasm --file cfc_granule.wasm --out cfc_granule.cwasm
 //!   layer1-bridge --op mitosis --parent node-01 --child node-02 --state-dir DIR
+//!   layer1-bridge --op swarm-seed --parent node-01 --children node-02,node-03,node-04 --state-dir DIR
 //!   layer1-bridge --op force-mutate --node node-02 --params '{"reason":"manual"}'
 //!   layer1-bridge --op all
 
@@ -212,6 +213,30 @@ fn op_mitosis(args: &[String]) -> Result<serde_json::Value> {
     lineage::mitosis(&parent, &child, &dir, arg_u64(args, "--now", 1_000))
 }
 
+/// Serial P2P seeding: one parent zygote -> N children with AsynchMitosis.
+fn op_swarm_seed(args: &[String]) -> Result<serde_json::Value> {
+    let parent = arg(args, "--parent").ok_or_else(|| anyhow!("--parent <node_id> is required"))?;
+    let children_raw = arg(args, "--children").unwrap_or_default();
+    let children: Vec<String> = children_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect();
+    if children.is_empty() {
+        return Err(anyhow!("--children a,b,c is required"));
+    }
+    let dir = lineage::state_dir(arg(args, "--state-dir").as_deref());
+    lineage::swarm_seed(
+        &parent,
+        &children,
+        &dir,
+        arg_u64(args, "--now", 1_000),
+        arg(args, "--wasm").as_deref(),
+        arg(args, "--expected-granule").as_deref(),
+    )
+}
+
 /// Zygote force 2: `force-mutate` raises gen on demand and closes the old gen.
 fn op_force_mutate(args: &[String]) -> Result<serde_json::Value> {
     let node = arg(args, "--node").ok_or_else(|| anyhow!("--node <node_id> is required"))?;
@@ -347,6 +372,7 @@ fn main() -> Result<()> {
         "swarm-tick" | "swarm_tick" => op_swarm_tick(&args),
         "granule-cwasm" | "granule_cwasm" => op_granule_cwasm(&args),
         "mitosis" => op_mitosis(&args),
+        "swarm-seed" | "swarm_seed" => op_swarm_seed(&args),
         "dialectica" => op_dialectica(&args),
         "dialectica-peer" | "dialectica_peer" => op_dialectica_peer(&args),
         "force-mutate" | "force_mutate" => op_force_mutate(&args),

@@ -18,7 +18,7 @@ use cfc_granule::runner::GranuleSession;
 use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, FlavorOscillator, MiniFlowLenia};
 use qfhr_probe::ShadowMemory;
 use epoch_crypto::{blind_grant, state_pcd_digest, RevocationRegistry, SlotAuthority};
-use qfhr_probe::{ChiralCommutator, QFhrr4};
+use qfhr_probe::{ChiralCommutator, DemandF, QFhrr4, SupplyW};
 use serde_json::{json, Value};
 use swarm_gossip::{Emit, Envelope, SilencePolicy};
 
@@ -71,6 +71,93 @@ impl FeedMetrics {
     pub fn project(&self) -> [u32; 6] {
         self.values
     }
+}
+
+/// Real reward telemetry from TequilAPI :4050.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RewardState {
+    pub earned_myst_per_hour: f32,
+    pub active_sessions: u32,
+    pub connect_fail_rate: f32,
+    pub has_data: bool,
+}
+
+impl RewardState {
+    pub fn from_value(value: &Value) -> Self {
+        let has_data = ["earned_myst_per_hour", "active_sessions", "connect_fail_rate"]
+            .iter()
+            .any(|key| value.get(*key).is_some());
+        Self {
+            earned_myst_per_hour: value
+                .get("earned_myst_per_hour")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+            active_sessions: value
+                .get("active_sessions")
+                .and_then(json_u32)
+                .unwrap_or(0),
+            connect_fail_rate: value
+                .get("connect_fail_rate")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+            has_data,
+        }
+    }
+}
+
+fn json_bool(value: &Value, key: &str, default: bool) -> bool {
+    match value.get(key) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().map(|n| n != 0.0).unwrap_or(default),
+        Some(Value::String(text)) => matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        _ => default,
+    }
+}
+
+fn json_f32(value: &Value, key: &str, default: f32) -> f32 {
+    value
+        .get(key)
+        .and_then(|raw| raw.as_f64().or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok())))
+        .map(|n| n as f32)
+        .unwrap_or(default)
+}
+
+fn parse_supply_demand(text: &str) -> (SupplyW, DemandF, RewardState) {
+    let value: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+    let demand_default = DemandF::default();
+    let bad_subnets = value
+        .get("bad_subnets")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let nat_mode = value
+        .get("nat_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("full_cone")
+        .to_ascii_lowercase();
+    let jitter = json_f32(&value, "rtt_jitter_ms", 0.0);
+    let loss = json_f32(&value, "udp_loss_pct", 0.0);
+    let supply = SupplyW {
+        nat_mode,
+        sysctl_ok: json_bool(&value, "sysctl_ok", true),
+        split_socket: json_bool(&value, "split_socket", false),
+        unique_ip: json_bool(&value, "unique_ip", true),
+        has_net_admin: json_bool(&value, "has_net_admin", true),
+        cpu_cores: json_f32(&value, "cpu_cores", 2.0),
+        ram_mb: json_f32(&value, "ram_mb", 2048.0),
+        safe_exit: json_bool(&value, "safe_exit", false) || json_bool(&value, "myst_safe_exit", false),
+        high_jitter: json_bool(&value, "high_jitter", false) || jitter > 50.0 || loss >= 5.0,
+        bad_subnets,
+    };
+    let demand = DemandF {
+        p2p_wireguard: json_f32(&value, "demand_wireguard", demand_default.p2p_wireguard),
+        partner_dvpn: json_f32(&value, "demand_dvpn", demand_default.partner_dvpn),
+        b2b_scraping: json_f32(&value, "demand_scraping", demand_default.b2b_scraping),
+        b2b_data_transfer: json_f32(&value, "demand_data_transfer", demand_default.b2b_data_transfer),
+        ocean_compute: json_f32(&value, "demand_ocean", demand_default.ocean_compute),
+        iroh_relay: json_f32(&value, "demand_iroh_relay", demand_default.iroh_relay),
+    };
+    (supply, demand, RewardState::from_value(&value))
 }
 
 fn json_u32(value: &Value) -> Option<u32> {
@@ -218,6 +305,11 @@ pub struct Organism {
     pub committed: [u8; 32],
     /// Feed vector the node expects on this tick (the last one it saw).
     pub predicted: Vec<u8>,
+    /// Demand <-> Supply resonator state (W_supply, F_demand, :4050 reward).
+    pub supply: SupplyW,
+    pub demand: DemandF,
+    pub reward: RewardState,
+    pub chosen: Option<qfhr_probe::ResonanceDecision>,
 }
 
 impl Organism {
@@ -241,6 +333,10 @@ impl Organism {
             predicted,
             flavor_oscillator: FlavorOscillator::new(),
             shadow_memory: ShadowMemory::new(256),
+            supply: SupplyW::default(),
+            demand: DemandF::default(),
+            reward: RewardState::default(),
+            chosen: None,
         }
     }
 
@@ -264,6 +360,8 @@ impl Organism {
         let qf = commutator.qfhrr();
         let k = qf.from_seed(&format!("epoch:{}:{}", self.gen, self.node_id));
         let w = qf.from_seed(&format!("weights:cfc:dgm:{:?}", self.archive.best().id));
+        // Demand_F <-> Supply_W resonance: commute(K, W_supply, F_demand).
+        let chosen = self.supply.resonate(&self.demand, &commutator, &k, &self.shadow_memory);
         let observed = feed.phases.clone();
         let message = commutator.message_128(&k, &w, &observed);
         // A healthy node sees the feed it predicts. A drift shows as an almost
@@ -299,7 +397,32 @@ impl Organism {
         let qf = QFhrr4::new(256);
         let current_config = qf.from_seed(&format!("config:gen{}:quality{}", self.gen, metrics.quality()));
         let shadow_blocked = self.shadow_memory.blocks(&current_config, 0.5);
-        let shadow_penalty = self.shadow_memory.resonance(&current_config);
+        let shadow_penalty = self.shadow_memory.resonance(&current_config).max(chosen.shadow_penalty);
+
+        // Real :4050 reward metrics update DgmArchive and ShadowMemory.
+        let reward = self.reward;
+        let reward_ok = reward.has_data
+            && reward.connect_fail_rate < 0.5
+            && (reward.earned_myst_per_hour > 0.0 || reward.active_sessions > 0);
+        let reward_score = if reward.has_data {
+            if reward_ok { 1.0 } else { 0.25 }
+        } else {
+            0.75
+        };
+        let bifurcation = (0.45 + reward.connect_fail_rate.clamp(0.0, 1.0) * 0.35)
+            .clamp(0.3, 0.8);
+        self.archive.bwd_feedback_update(
+            if chosen.relay { 1.0 } else { 0.0 },
+            reward.earned_myst_per_hour.max(0.0).min(10.0) / 10.0,
+            bifurcation,
+            shadow_penalty * (1.0 - reward_score * 0.5),
+        );
+        let mut reward_shadow_failed = false;
+        if reward.has_data && !reward_ok {
+            self.shadow_memory.bundle_fail(&current_config);
+            reward_shadow_failed = true;
+        }
+        self.chosen = Some(chosen.clone());
 
         // 4. Triple valve.
         let anomaly = feed_mismatch || decision == Decision::Handoff || metrics.quality() == 0;
@@ -342,6 +465,35 @@ impl Organism {
             "committed": hex(&self.committed),
             "active_flavor": active_flavor,
             "shadow_penalty": round3(shadow_penalty),
+            "myst_services": chosen.myst_services,
+            "resonance": {
+                "commute_128_b64": base64_encode(&chosen.commute_128),
+                "resonance": chosen.resonance,
+                "supply_demand": chosen.supply_demand,
+                "demand_recovered": chosen.demand_recovered,
+                "shadow_penalty": chosen.shadow_penalty,
+                "ocean": chosen.ocean,
+                "split_socket": chosen.split_socket,
+                "relay": chosen.relay,
+                "flavor": chosen.flavor,
+            },
+            "reward": {
+                "earned_myst_per_hour": reward.earned_myst_per_hour,
+                "active_sessions": reward.active_sessions,
+                "connect_fail_rate": reward.connect_fail_rate,
+                "has_data": reward.has_data,
+                "score": reward_score,
+                "shadow_failed": reward_shadow_failed,
+                "sessions": reward.active_sessions,
+            },
+            "dgm": {
+                "branches": self.archive.len(),
+                "active": self.archive.active().id,
+                "best_score": self.archive.best().score,
+                "accepted": observation.accepted,
+                "reward_score": reward_score,
+                "shadow_penalty": round3(shadow_penalty),
+            },
         });
 
         if !gate.opened() {
@@ -612,6 +764,10 @@ pub fn swarm_tick(
         }
     }
     let mut organism = Organism::new(node_id);
+    let (supply, demand, reward) = parse_supply_demand(input);
+    organism.supply = supply;
+    organism.demand = demand;
+    organism.reward = reward;
     if let Some(record) = &lineage {
         organism.gen = record.gen.max(1);
         if let Some(digest) = hex32(&record.pcd_digest) {

@@ -13,8 +13,9 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use epoch_crypto::{state_pcd_digest, EpochId, SlotAuthority};
+use epoch_crypto::{state_pcd_digest, CoeffectBudget, EpochId, SlotAuthority};
 use serde_json::{json, Value};
+use qfhr_probe::{ChiralCommutator, DEFAULT_DIM};
 use swarm_gossip::Envelope;
 
 use crate::organism::{self, FeedMetrics, GranuleMemory};
@@ -315,9 +316,19 @@ pub fn mitosis(parent: &str, child: &str, dir: &str, now: u64) -> Result<Value> 
         .with_context(|| format!("rename to {}", child_state.display()))?;
 
     // A new identity: own authority root, own HKDF contour, gen = 1.
+    // Biscuit is issued with an explicit graded CoeffectBudget.
     let authority = SlotAuthority::new();
+    let budget = CoeffectBudget {
+        max_handoffs: 4,
+        max_ticks: 10_000,
+        max_bytes: 1_000_000,
+    };
     let biscuit = authority
-        .issue(child, 1, 600, now)
+        .issue_graded(child, 1, 600, now, budget)
+        .map_err(|denied| anyhow!(denied.to_string()))?;
+    authority
+        .verify_graded(&biscuit, child, 1, now + 1, &RevocationRegistry::new(),
+                       1, 1, memory.len() as u64)
         .map_err(|denied| anyhow!(denied.to_string()))?;
     let parent_authority = SlotAuthority::new();
     let parent_biscuit = parent_authority
@@ -405,8 +416,136 @@ pub fn mitosis(parent: &str, child: &str, dir: &str, now: u64) -> Result<Value> 
         "biscuit_fp": digest_hex("biscuit", &biscuit),
         "parent_biscuit_fp": digest_hex("biscuit", &parent_biscuit),
         "biscuit_isolated": biscuit_isolated,
+        "coeffect_budget": {
+            "max_handoffs": budget.max_handoffs,
+            "max_ticks": budget.max_ticks,
+            "max_bytes": budget.max_bytes,
+            "budget_ok": true,
+        },
         "excluded": EXCLUDED,
         "lineage": lineage_path(dir, child).display().to_string(),
+    }))
+}
+
+/// `layer1-bridge --op swarm-seed --parent <id> --children a,b,c`
+///
+/// Serial seeding: one parent zygote produces N children via AsynchMitosis,
+/// each with its own phi_i, HKDF contour and graded Biscuit budget. The
+/// verified granule (`--wasm` / `--expected-granule`) and one iroh-gossip
+/// capsule per child are returned for the Python target dispatcher.
+pub fn swarm_seed(
+    parent: &str,
+    children: &[String],
+    dir: &str,
+    now: u64,
+    wasm: Option<&str>,
+    expected_granule: Option<&str>,
+) -> Result<Value> {
+    if children.is_empty() {
+        return Err(anyhow!("--children must list at least one child"));
+    }
+    let mut granule_id = None;
+    let mut granule_verified = false;
+    if let Some(wasm_path) = wasm {
+        let data = std::fs::read(wasm_path).with_context(|| format!("read {wasm_path}"))?;
+        if !data.starts_with(b"\0asm") {
+            return Err(anyhow!("{wasm_path} is not a wasm binary"));
+        }
+        let id = cfc_granule::runner::granule_id(&data);
+        granule_verified = cfc_granule::runner::verify_granule_id(&data, &id);
+        if !granule_verified {
+            return Err(anyhow!("granule content address failed verification"));
+        }
+        if let Some(expected) = expected_granule {
+            if !expected.is_empty() && expected != id {
+                return Err(anyhow!("granule mismatch: got {id}, expected {expected}"));
+            }
+        }
+        granule_id = Some(id);
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("create {dir}"))?;
+    let budget = CoeffectBudget {
+        max_handoffs: 4,
+        max_ticks: 10_000,
+        max_bytes: 1_000_000,
+    };
+    let mut results = Vec::new();
+    let mut phis: Vec<f32> = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        let now_i = now.saturating_add(index as u64);
+        let mut result = mitosis(parent, child, dir, now_i)?;
+        let phi = result.get("phi_i").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        phis.push(phi);
+        let digest_text = result
+            .get("child_pcd_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let digest = crate::organism::hex32(&digest_text).unwrap_or([0u8; 32]);
+        let commutator = ChiralCommutator::with_dim(DEFAULT_DIM, &digest);
+        let qf = commutator.qfhrr();
+        let k = qf.from_seed(&format!("epoch:1:{parent}"));
+        let w = qf.from_seed(&format!("supply:swarm:{child}"));
+        let f = qf.from_seed(&format!("demand:swarm:{child}"));
+        let chiral = commutator.message_128(&k, &w, &f);
+        let authority = SlotAuthority::new();
+        let token = authority
+            .issue_graded(child, 1, 600, now_i, budget)
+            .map_err(|denied| anyhow!(denied.to_string()))?;
+        authority
+            .verify_graded(&token, child, 1, now_i + 1, &RevocationRegistry::new(),
+                           1, 1, 128)
+            .map_err(|denied| anyhow!(denied.to_string()))?;
+        let envelope = Envelope::new(parent.to_string(), 1, digest, 0.0, token, chiral);
+        let wire = envelope.encode();
+        let outbox = path_in(dir, &format!("gossip-outbox-{child}.jsonl"));
+        append_jsonl(
+            &outbox,
+            &json!({
+                "ts": now_i,
+                "node_id": child,
+                "parent": parent,
+                "gen": 1,
+                "topic_gen": 1,
+                "reason": "swarm-seed",
+                "phi_i": phi,
+                "wire_b64": base64::engine::general_purpose::STANDARD.encode(&wire),
+            }),
+        )?;
+        result["chiral_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(chiral));
+        result["capsule_bytes"] = json!(wire.len());
+        result["gossip_outbox"] = json!(outbox.display().to_string());
+        result["coeffect_budget"] = json!({
+            "max_handoffs": budget.max_handoffs,
+            "max_ticks": budget.max_ticks,
+            "max_bytes": budget.max_bytes,
+            "budget_ok": true,
+        });
+        results.push(result);
+    }
+    let tau = 10.0f32;
+    let mut min_phi_distance = tau;
+    for i in 0..phis.len() {
+        for j in (i + 1)..phis.len() {
+            let raw = (phis[i] - phis[j]).abs();
+            let distance = raw.min(tau - raw);
+            if distance < min_phi_distance {
+                min_phi_distance = distance;
+            }
+        }
+    }
+    let anti_phase = phis.len() < 2 || min_phi_distance > 0.05;
+    Ok(json!({
+        "ok": true,
+        "op": "swarm-seed",
+        "parent": parent,
+        "children": results,
+        "child_count": children.len(),
+        "granule_id": granule_id,
+        "granule_verified": granule_verified,
+        "anti_phase": anti_phase,
+        "min_phi_distance": round3(f64::from(min_phi_distance)),
+        "phi_values": phis,
     }))
 }
 

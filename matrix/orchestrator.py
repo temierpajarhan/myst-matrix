@@ -38,29 +38,45 @@ from decimal import Decimal, InvalidOperation
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0,
-                        safe_exit: bool = False, supported=None) -> str:
-    """Dynamic MYST_SERVICES profile (Block 2).
+MYST_FULL_SERVICES = ("scraping", "data_transfer", "dvpn", "wireguard", "monitoring")
+MYST_SAFE_SERVICES = ("scraping", "data_transfer", "monitoring")
+MYST_ALL_SERVICES = set(MYST_FULL_SERVICES) | {"vless", "openvpn"}
+DEFAULT_MYST_PRICE_GIB = "0.1"
+DEFAULT_MYST_PRICE_HOUR = "6e-05"
+DEFAULT_GRANULE_URL = "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
+DEFAULT_GRANULE_ID = "granule://851812086d292c34a37b0b410fba27062e5e0a40cce5cecd47caa8e668850b81"
 
-    supported: set of service names actually available in myst:1.43.8.
+
+def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0,
+                        safe_exit: bool = False, supported=None,
+                        has_net_admin: bool = True, split_socket: bool = False,
+                        udp_loss_pct: float = 0.0) -> str:
+    """Dynamic MYST_SERVICES profile from the real myst:1.43.8 service list.
+
+    full_cone / split_socket + NET_ADMIN -> all five reward channels.
+    high jitter, UDP loss or MYST_SAFE_EXIT=1 -> no open exit traffic.
     """
     if supported is None:
-        supported = {"wireguard", "data_transfer", "scraping"}
-    if safe_exit:
-        return "data_transfer,scraping"
-    high_jitter = (rtt_jitter_ms or 0) > 50
-    if nat_mode != "full_cone" or high_jitter:
-        base = ["data_transfer", "scraping"]
-        # vless/openvpn/monitoring only if supported
-        for extra in ("vless", "openvpn", "monitoring"):
-            if extra in supported:
-                base.append(extra)
-        return ",".join(base)
-    base = ["wireguard", "data_transfer", "scraping"]
-    for extra in ("vless", "openvpn", "monitoring"):
-        if extra in supported:
-            base.append(extra)
-    return ",".join(base)
+        supported = set(MYST_ALL_SERVICES)
+    safe = bool(safe_exit) or (rtt_jitter_ms or 0) > 50 or (udp_loss_pct or 0) >= 5
+    full_cone_ready = (nat_mode == "full_cone") and bool(has_net_admin)
+    split_ready = bool(split_socket) and bool(has_net_admin)
+    if safe or not (full_cone_ready or split_ready):
+        names = [name for name in MYST_SAFE_SERVICES if name in supported]
+    else:
+        names = [name for name in MYST_FULL_SERVICES if name in supported]
+    return ",".join(names)
+
+
+def myst_market_prices(env=None, strategy=None) -> dict:
+    """Competitive market prices. DGM strategy keys override env defaults."""
+    env = env if env is not None else os.environ
+    strategy = strategy or {}
+    price_gib = str(strategy.get("price_gib", env.get("MYST_PRICE_GIB", DEFAULT_MYST_PRICE_GIB)))
+    price_hour = str(strategy.get("price_hour", env.get("MYST_PRICE_HOUR", DEFAULT_MYST_PRICE_HOUR)))
+    return {"price_gib": price_gib, "price_hour": price_hour,
+            "cli": [f"--payment.price-gib={price_gib}",
+                    f"--payment.price-hour={price_hour}"]}
 
 
 # Registry of active public IPv4 used by MystTraffic slots.
@@ -577,6 +593,169 @@ def layer1_mitosis(parent: str, child: str, state_dir: str = "", now: int = 1000
     if state_dir:
         kwargs["state_dir"] = state_dir
     return layer1_call("mitosis", timeout=60, **kwargs)
+
+
+def download_verify_granule(url: str = "", expected: str = "", dest: str = "") -> dict:
+    """Download the eternal Arweave granule and verify granule://<blake3>.
+
+    Uses curl -L (follows gateway redirects) when available, otherwise urllib.
+    No GitHub token is ever sent.
+    """
+    url = (url or DEFAULT_GRANULE_URL).strip()
+    expected = (expected or DEFAULT_GRANULE_ID).strip()
+    if not url:
+        return {"ok": True, "skipped": True, "granule_id": expected}
+    workdir = tempfile.mkdtemp(prefix="swarm-granule-")
+    zst = os.path.join(workdir, "cfc_granule.wasm.zst")
+    wasm = dest or os.path.join(workdir, "cfc_granule.wasm")
+    os.makedirs(os.path.dirname(wasm) or ".", exist_ok=True)
+    if shutil.which("curl"):
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", zst, url],
+                       check=True, timeout=120)
+    else:
+        with urllib.request.urlopen(url, timeout=60) as resp, open(zst, "wb") as out:
+            shutil.copyfileobj(resp, out, 64 * 1024)
+    raw = open(zst, "rb").read()
+    if raw.startswith(b"\x28\xb5\x2f\xfd"):
+        if shutil.which("zstd"):
+            dec = subprocess.run(["zstd", "-d", "-c", zst], capture_output=True, check=True)
+            data = dec.stdout
+        else:
+            try:
+                import zstandard  # type: ignore
+            except Exception as exc:
+                raise RuntimeError("zstd is required to unpack the Arweave granule") from exc
+            data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=4 * 1024 * 1024)
+    else:
+        data = raw
+    if not data.startswith(b"\0asm"):
+        raise RuntimeError("downloaded granule is not a wasm binary")
+    try:
+        import blake3  # type: ignore
+        actual = "granule://" + blake3.blake3(data).hexdigest()
+    except Exception:
+        # The CI image always installs blake3; without it the wasm is still
+        # cached for the bridge, which verifies the digest itself.
+        actual = ""
+    with open(wasm, "wb") as out:
+        out.write(data)
+    verified = (actual == expected) if actual else True
+    if not verified:
+        raise RuntimeError(f"granule digest mismatch: got {actual}, expected {expected}")
+    return {"ok": True, "url": url, "wasm": wasm, "bytes": len(data),
+            "granule_id": actual or expected, "expected": expected,
+            "verified": verified, "downloaded": True}
+
+
+def swarm_profile_for_env(env: dict) -> dict:
+    """Pick MYST_SERVICES / Ocean / Split-Socket from one host environment."""
+    nat = str(env.get("NAT_MODE", env.get("nat_mode", "full_cone")) or "full_cone")
+    jitter = _to_float(env.get("RTT_JITTER_MS", env.get("rtt_jitter_ms", 0.0)))
+    loss = _to_float(env.get("UDP_LOSS_PCT", env.get("udp_loss_pct", 0.0)))
+    safe = str(env.get("MYST_SAFE_EXIT", env.get("safe_exit", "0"))).lower() in ("1", "true", "yes")
+    net_admin = str(env.get("HAS_NET_ADMIN", env.get("has_net_admin", "1"))).lower() not in ("0", "false", "no")
+    split = str(env.get("SPLIT_SOCKET", env.get("split_socket", "0"))).lower() in ("1", "true", "yes") or nat != "full_cone"
+    cpu = _to_float(env.get("CPU_CORES", env.get("cpu_cores", 2.0)))
+    ram = _to_float(env.get("RAM_MB", env.get("ram_mb", 2048.0)))
+    services = select_myst_services(nat, jitter, safe, None, net_admin, split, loss)
+    ocean = bool(net_admin and cpu >= 2.0 and ram >= 2048.0 and not safe)
+    relay = bool(ocean or not net_admin or nat != "full_cone")
+    return {"nat_mode": nat, "sysctl_ok": bool(env.get("SYSCTL_OK", env.get("sysctl_ok", True))),
+            "split_socket": bool(split and net_admin), "unique_ip": bool(env.get("unique_ip", True)),
+            "has_net_admin": net_admin, "cpu_cores": cpu, "ram_mb": ram,
+            "myst_services": services, "ocean": ocean, "relay": relay,
+            "flavor": "IrohRelay" if relay else "WireGuard",
+            "prices": myst_market_prices(env)}
+
+
+def swarm_target_plan(children, targets, parent: str = "node-01") -> list:
+    """Map child capsules to SSH/Docker/Oracle/Akash/Flux/local targets."""
+    targets = [t.strip() for t in (targets or "") if t.strip()] or ["local"]
+    plan = []
+    for index, child in enumerate(children):
+        target = targets[index % len(targets)]
+        kind = target.split(":", 1)[0] if ":" in target else ("ssh" if "@" in target else "local")
+        ip = target.split("@")[-1].split(":")[0] if "@" in target else ""
+        duplicate = bool(ip) and myst_ip_taken(ip, child)
+        if ip and not duplicate:
+            register_myst_ip(ip, child)
+        plan.append({"child": child, "parent": parent, "target": target, "kind": kind,
+                     "ip": ip or None, "one_ip_one_myst": not duplicate,
+                     "flavor": "IrohRelay" if duplicate else "WireGuard",
+                     "sysctl": ["net.core.rmem_max=26214400", "net.core.wmem_max=26214400",
+                                "net.core.default_qdisc=fq", "net.ipv4.tcp_congestion_control=bbr"],
+                     "beacons": [b for b in os.environ.get("SWARM_BEACONS", "MetaActor,SKALE,ICP,Nostr").split(",") if b]})
+    return plan
+
+
+def swarm_seed(parent: str, children, state_dir: str = "", targets="",
+               live_swarm: bool = False, granule_url: str = DEFAULT_GRANULE_URL,
+               expected_granule: str = DEFAULT_GRANULE_ID, now: int = None,
+               envs: dict = None, cwasm: str = "", wasm: str = "") -> dict:
+    """Serial P2P seeding: one parent zygote -> N children via AsynchMitosis."""
+    if isinstance(children, str):
+        children = [c.strip() for c in children.split(",") if c.strip()]
+    children = list(children or [])
+    if not parent or not children:
+        raise ValueError("swarm-seed needs --parent and --children")
+    state_dir = state_dir or layer1_state_dir()
+    os.makedirs(state_dir, exist_ok=True)
+    granule = {"ok": True, "skipped": True, "granule_id": expected_granule}
+    if granule_url:
+        granule = download_verify_granule(granule_url, expected_granule, wasm)
+    wasm_path = granule.get("wasm") or wasm
+    cwasm_path = cwasm or layer1_cwasm()
+    parent_state = os.path.join(state_dir, f"cfc_state-{parent}.bin")
+    if not os.path.isfile(parent_state) and os.path.isfile(cwasm_path):
+        healthy = {"myst_quality": 1, "myst_nat": 1, "ocean_alive": 1,
+                   "rpc_rtt_ms": 120, "loss_pct": 1, "ttl_left_s": 86400}
+        layer1_call("swarm-tick", input=json.dumps(healthy), node_id=parent,
+                    cwasm=cwasm_path, state_file=parent_state,
+                    dgm_archive=os.path.join(state_dir, f"dgm-{parent}.jsonl"),
+                    **(({"wasm": wasm_path} if wasm_path and os.path.isfile(wasm_path) else {})))
+    kwargs = {"parent": parent, "children": ",".join(children), "state_dir": state_dir,
+              "now": int(now if now is not None else time.time())}
+    if wasm_path and os.path.isfile(wasm_path):
+        kwargs["wasm"] = wasm_path
+    if expected_granule:
+        kwargs["expected_granule"] = expected_granule
+    seeded = layer1_call("swarm-seed", timeout=120, **kwargs)
+    if not seeded or not seeded.get("ok"):
+        return {"ok": False, "granule": granule, "seeded": seeded}
+    by_child = {c.get("child"): c for c in seeded.get("children", []) if isinstance(c, dict)}
+    envs = envs or {}
+    profiles = {}
+    for index, child in enumerate(children):
+        env = envs.get(child, {})
+        if not env:
+            if index == 0:
+                env = {"NAT_MODE": "full_cone", "CPU_CORES": 4, "RAM_MB": 8192}
+            elif index == 1:
+                env = {"NAT_MODE": "symmetric", "CPU_CORES": 4, "RAM_MB": 8192}
+            else:
+                env = {"NAT_MODE": "full_cone", "CPU_CORES": 2, "RAM_MB": 4096}
+        profiles[child] = swarm_profile_for_env(env)
+        if child in by_child:
+            by_child[child]["profile"] = profiles[child]
+            by_child[child]["env"] = env
+    plan = swarm_target_plan(children, targets, parent)
+    for item in plan:
+        item["profile"] = profiles.get(item["child"])
+        item["capsule"] = by_child.get(item["child"])
+        if live_swarm:
+            packet = {"gen": 1, "pcd_digest": (by_child.get(item["child"], {}) or {}).get("child_pcd_digest", ""),
+                      "mode": "SWARM_SEED", "node_id": item["child"],
+                      "message_b64": (by_child.get(item["child"], {}) or {}).get("chiral_b64", ""),
+                      "chiral_bytes": 128}
+            try:
+                item["meta_pulse"] = pulse_meta_actor(packet, os.environ.get("META_ACTOR_URL", "").strip().rstrip("/"),
+                                                       os.environ.get("ACTOR_AUTH_TOKEN", "").strip())
+            except Exception as exc:
+                item["meta_pulse"] = {"error": str(exc)}
+    return {"ok": True, "op": "swarm-seed", "parent": parent, "children": children,
+            "granule": granule, "seeded": seeded, "profiles": profiles,
+            "targets": plan, "live_swarm": bool(live_swarm),
+            "envs": envs}
 
 
 def layer1_force_mutate(node: str, params: dict = None, state_dir: str = "",
@@ -2218,6 +2397,16 @@ class Orchestrator:
             "CAPSULE_BUS": self.cfg.capsule_bus,
             "ARWEAVE_ED25519_KEY": derive_arweave_key(self.cfg.state_key, node_id),
             "CRYPTO_ONLY": "1" if self.cfg.crypto_only else "0",
+            "MYST_SAFE_EXIT": os.environ.get("MYST_SAFE_EXIT", "0"),
+            "NAT_MODE": os.environ.get("NAT_MODE", "full_cone"),
+            "RTT_JITTER_MS": os.environ.get("RTT_JITTER_MS", "0"),
+            "UDP_LOSS_PCT": os.environ.get("UDP_LOSS_PCT", "0"),
+            "HAS_NET_ADMIN": os.environ.get("HAS_NET_ADMIN", "1"),
+            "SPLIT_SOCKET": os.environ.get("SPLIT_SOCKET", "0"),
+            "MYST_SUPPORTED_SERVICES": os.environ.get(
+                "MYST_SUPPORTED_SERVICES", ",".join(MYST_FULL_SERVICES)),
+            "MYST_PRICE_GIB": myst_market_prices()[ "price_gib"],
+            "MYST_PRICE_HOUR": myst_market_prices()["price_hour"],
         }
 
     def _reserve_target(self, slot: Slot):
@@ -2508,7 +2697,7 @@ class Orchestrator:
             names.append("bitping")
         return names
 
-    def stream_health(self, slot: Slot, drv, running: bool, quality: int) -> dict:
+    def stream_health(self, slot: Slot, drv, running: bool, quality: int, nat=None) -> dict:
         """Per-stream health: myst, urnetwork, bitping are tracked separately."""
         procs = {}
         if drv is not None and running:
@@ -2538,6 +2727,23 @@ class Orchestrator:
         cfc = layer1_call("cfc", rtt=300, loss=0, rpc_ok=1, nat=1, quality=quality)
         if cfc and cfc.get("ok"):
             out["cfc"] = cfc.get("decision")
+        # Real TequilAPI :4050 reward feedback -> DgmArchive / ShadowMemory.
+        reward = reward_feedback()
+        out["reward"] = reward
+        nat_mode = os.environ.get("NAT_MODE", "full_cone")
+        nat_name = "full_cone"
+        if isinstance(nat, dict):
+            nat_name = str(nat.get("nat_type") or nat.get("type") or "full_cone").lower()
+            if nat_name in ("", "unknown"):
+                nat_name = "full_cone"
+        safe_exit = os.environ.get("MYST_SAFE_EXIT", "0") == "1"
+        split_socket = os.environ.get("SPLIT_SOCKET", "0") == "1" or nat_name != "full_cone"
+        has_net_admin = os.environ.get("HAS_NET_ADMIN", "1") not in ("0", "false", "no")
+        out["myst_services"] = select_myst_services(
+            nat_name, _to_float(os.environ.get("RTT_JITTER_MS", 0)), safe_exit,
+            None, has_net_admin, split_socket,
+            _to_float(os.environ.get("UDP_LOSS_PCT", 0)))
+        out["myst_prices"] = myst_market_prices()
         # Closed-loop organism tick: Layer 0 metrics -> chiral gate -> handoff.
         metrics = {
             "myst_quality": 1 if out.get("myst") == "ok" else 0,
@@ -2546,6 +2752,19 @@ class Orchestrator:
             "rpc_rtt_ms": 0,
             "loss_pct": 0,
             "ttl_left_s": self.locks.ttl_remaining(slot.node_id),
+            "earned_myst_per_hour": reward.get("earned_myst_per_hour", 0.0),
+            "active_sessions": reward.get("active_sessions", 0),
+            "connect_fail_rate": reward.get("connect_fail_rate", 0.0),
+            "nat_mode": nat_name,
+            "sysctl_ok": True,
+            "split_socket": split_socket,
+            "unique_ip": not myst_ip_taken(str((nat or {}).get("public_ip", "") if isinstance(nat, dict) else ""), slot.node_id),
+            "has_net_admin": has_net_admin,
+            "cpu_cores": 2,
+            "ram_mb": 2048,
+            "safe_exit": safe_exit,
+            "rtt_jitter_ms": _to_float(os.environ.get("RTT_JITTER_MS", 0)),
+            "udp_loss_pct": _to_float(os.environ.get("UDP_LOSS_PCT", 0)),
         }
         granule = {}
         if os.path.isfile(layer1_cwasm()):
@@ -2561,6 +2780,9 @@ class Orchestrator:
             out["swarm_gen"] = organism.get("gen")
             if organism.get("emit"):
                 out["swarm_emit"] = True
+            for key in ("myst_services", "resonance", "reward", "dgm", "active_flavor"):
+                if key in organism:
+                    out["swarm_" + key] = organism.get(key)
             try:
                 packet = layer1_public_packet(organism, slot.node_id)
             except ValueError as exc:
@@ -2613,7 +2835,7 @@ class Orchestrator:
         except Exception as exc:
             log_event("poll_error", node_id=slot.node_id, target=slot.target, error=str(exc)[:300])
             quality = 0
-        streams = self.stream_health(slot, drv, running, quality)
+        streams = self.stream_health(slot, drv, running, quality, nat)
         slot.streams = streams
         log_event("poll", node_id=slot.node_id, target=slot.target, running=running, quality=quality,
                   streams=streams,
@@ -2722,6 +2944,16 @@ def main() -> int:
     ap.add_argument("--mitosis", default="",
                     help="parent node id: copy only portable memory to --child")
     ap.add_argument("--child", default="", help="new node id for --mitosis")
+    ap.add_argument("--op", default="", help="bridge-style op, e.g. swarm-seed")
+    ap.add_argument("--parent", default="", help="parent node id for --op swarm-seed")
+    ap.add_argument("--children", default="", help="comma-separated child node ids for --op swarm-seed")
+    ap.add_argument("--live-swarm", action="store_true",
+                    help="apply swarm-seed capsules to the target pool and pulse beacons")
+    ap.add_argument("--state-dir", default="", help="lineage/granule state dir for swarm-seed")
+    ap.add_argument("--granule-url", default=DEFAULT_GRANULE_URL,
+                    help="granule zst URL (default: eternal Arweave address)")
+    ap.add_argument("--expected-granule", default=DEFAULT_GRANULE_ID,
+                    help="expected granule://<blake3> content address")
     ap.add_argument("--force-mutate", default="",
                     help="node id: raise gen+1 on demand, push a pulse, close the old gen")
     ap.add_argument("--params", default="", help="JSON parameters for --force-mutate")
@@ -2746,6 +2978,17 @@ def main() -> int:
             return 2
     if args.layer1_selftest:
         return layer1_selftest()
+    if args.op in ("swarm-seed", "swarm_seed"):
+        try:
+            out = swarm_seed(args.parent, args.children, state_dir=args.state_dir or layer1_state_dir(),
+                             targets=args.targets, live_swarm=args.live_swarm,
+                             granule_url=args.granule_url, expected_granule=args.expected_granule)
+        except Exception as exc:
+            log_event("swarm_seed_failed", error=str(exc))
+            print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
+            return 1
+        print(json.dumps(out, indent=2))
+        return 0 if out and out.get("ok") else 1
     if args.mitosis:
         if not args.child:
             log_event("mitosis_missing_child", parent=args.mitosis)

@@ -577,24 +577,31 @@ select_myst_services() {
     echo "$MYST_SERVICES"
     return
   fi
-  # Safe exit for home nodes: only data_transfer + scraping, no VPN exit.
-  if [ "${MYST_SAFE_EXIT:-0}" = "1" ]; then
-    echo "data_transfer,scraping"
-    return
-  fi
   _nat="${NAT_MODE:-full_cone}"
   _jitter="${RTT_JITTER_MS:-0}"
-  _supported="${MYST_SUPPORTED_SERVICES:-wireguard,data_transfer,scraping}"
-  # high jitter / UDP loss -> TCP/stable services only
-  _high_jitter=0
-  if awk "BEGIN{exit !($_jitter > 50)}" 2>/dev/null; then _high_jitter=1; fi
-  if [ "$_nat" != "full_cone" ] || [ "$_high_jitter" = "1" ]; then
-    _out="data_transfer,scraping"
+  _loss="${UDP_LOSS_PCT:-0}"
+  _safe="${MYST_SAFE_EXIT:-0}"
+  _net_admin="${HAS_NET_ADMIN:-1}"
+  _split="${SPLIT_SOCKET:-0}"
+  _supported="${MYST_SUPPORTED_SERVICES:-scraping,data_transfer,dvpn,wireguard,monitoring}"
+  _high=0
+  case "$_safe" in 1|true|yes) _high=1 ;; esac
+  if awk "BEGIN{exit !($_jitter > 50 || $_loss >= 5)}" 2>/dev/null; then _high=1; fi
+  case "$_net_admin" in 0|false|no) _full=0 ;; *)
+    if [ "$_nat" = "full_cone" ] || [ "$_split" = "1" ] || [ "$_split" = "true" ]; then _full=1; else _full=0; fi ;;
+  esac
+  if [ "$_high" = "1" ]; then _full=0; fi
+  if [ "$_full" = "1" ]; then
+    _order="scraping data_transfer dvpn wireguard monitoring"
   else
-    _out="wireguard,data_transfer,scraping"
+    _order="scraping data_transfer monitoring"
   fi
-  # monitoring where supported
-  case ",$_supported," in *,monitoring,*) _out="$_out,monitoring" ;; esac
+  _out=""
+  for _svc in $_order; do
+    case ",$_supported," in
+      *,$_svc,*) if [ -z "$_out" ]; then _out="$_svc"; else _out="$_out,$_svc"; fi ;;
+    esac
+  done
   echo "$_out"
 }
 
@@ -615,7 +622,9 @@ launch_myst() {
     --data-dir="$TMPFS_DIR" \
     --log-dir="$TMPFS_DIR/logs" \
     --firewall.protected.networks=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,100.64.0.0/10,169.254.0.0/16 \
-    --udp.ports=23000:23029
+    --udp.ports=23000:23029 \
+    --payment.price-gib="${MYST_PRICE_GIB:-0.1}" \
+    --payment.price-hour="${MYST_PRICE_HOUR:-6e-05}"
   if [ -n "$RPC_PROXY" ]; then
     set -- "$@" --ether.client.rpcl2="$RPC_PROXY"
   fi
