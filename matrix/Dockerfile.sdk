@@ -11,7 +11,11 @@ RUN apk add --no-cache \
  && (pip3 install --no-cache-dir --break-system-packages google-genai \
      || pip3 install --no-cache-dir google-genai)
 
-RUN mkdir -p /opt/matrix
+RUN mkdir -p /opt/matrix /opt/layer1
+COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /layer1-bridge /opt/layer1/layer1-bridge
+COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.wasm /opt/layer1/cfc_granule.wasm
+COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.cwasm /opt/layer1/cfc_granule.cwasm
+RUN chmod +x /opt/layer1/layer1-bridge 2>/dev/null || true
 COPY bundle.py probe.py storage.py gemini_advisor.py /opt/matrix/
 COPY entrypoint.sdk.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /opt/matrix/*.py

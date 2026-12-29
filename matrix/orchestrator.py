@@ -137,7 +137,7 @@ def ensure_layer1_artifacts(url: str = "", dest_dir: str = "") -> dict:
         return {"ok": True, "binary": binary, "cwasm": cwasm,
                 "wasm": layer1_wasm(), "downloaded": False}
     url = (url or os.environ.get("LAYER1_BUNDLE_URL", "")).strip()
-    if not url and os.environ.get("LAYER1_MIRROR_URL", "").strip() and not os.environ.get("LAYER1_BUNDLE_TOKEN", "").strip():
+    if not url and os.environ.get("LAYER1_MIRROR_URL", "").strip():
         url = os.environ.get("LAYER1_MIRROR_URL", "").strip()
     if not url:
         repo = os.environ.get("LAYER1_RELEASE_REPO") or os.environ.get("GITHUB_REPOSITORY", "")
@@ -152,16 +152,8 @@ def ensure_layer1_artifacts(url: str = "", dest_dir: str = "") -> dict:
     try:
         from urllib.parse import urlparse as _up
         _scheme = _up(url).scheme.lower()
-        _token = os.environ.get("LAYER1_BUNDLE_TOKEN", "").strip()
         if _scheme in ("ipfs", "arweave"):
             storage.download(url, archive)
-        elif _scheme in ("http", "https") and _token:
-            req = urllib.request.Request(
-                url, headers={"Authorization": f"Bearer {_token}",
-                             "Accept": "application/octet-stream"})
-            with urllib.request.urlopen(req, timeout=180) as resp, open(archive, "wb") as out:
-                import shutil as _shutil
-                _shutil.copyfileobj(resp, out, 64 * 1024)
         else:
             urllib.request.urlretrieve(url, archive)
         with tarfile.open(archive, "r:gz") as tar:

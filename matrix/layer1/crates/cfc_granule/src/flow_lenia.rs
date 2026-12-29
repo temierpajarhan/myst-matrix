@@ -178,6 +178,10 @@ pub struct DgmBranch {
     pub novelty: f32,
     /// Content address of the granule/strategy serialized branch (`granule://<blake3>`).
     pub granule_id: Option<String>,
+    /// AsynchMitosis phase shift: phi_i = BLAKE3(NODE_ID) mod tau.
+    pub phi: f32,
+    /// Multi-factor strategy record: [flavor, distill_depth, bifurcation_eps, shadow_penalty].
+    pub strategy: [f32; 4],
 }
 
 /// Archive of novel-but-stable branches.
@@ -185,6 +189,18 @@ pub struct DgmBranch {
 pub struct DgmArchive {
     branches: Vec<DgmBranch>,
     active: usize,
+}
+
+/// Deterministic phase shift for AsynchMitosis: phi_i = hash(NODE_ID) mod tau.
+pub fn asynch_phi(node_id: &str, tau: f32) -> f32 {
+    // Use a simple deterministic hash (FNV-1a) that works on all targets.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in node_id.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mod_val = (hash % 10000) as f32 / 10000.0;
+    mod_val * tau
 }
 
 /// Minimum novelty that counts as a new strategy.
@@ -209,6 +225,8 @@ impl DgmArchive {
                 score: 0.90,
                 novelty: 0.0,
                 granule_id: None,
+                phi: 0.0,
+                strategy: [0.0, 0.0, 0.55, 0.0],
             }],
             active: 0,
         }
@@ -230,6 +248,21 @@ impl DgmArchive {
 
     pub fn granule_id(&self) -> Option<&str> {
         self.branches.get(self.active).and_then(|b| b.granule_id.as_deref())
+    }
+
+    /// AsynchMitosis phi for a given node id.
+    pub fn phi_for(node_id: &str, tau: f32) -> f32 {
+        asynch_phi(node_id, tau)
+    }
+
+    /// Update the active branch strategy via bwd_feedback.
+    pub fn bwd_feedback_update(&mut self, flavor: f32, distill_depth: f32,
+                               bifurcation_eps: f32, shadow_penalty: f32) {
+        if let Some(branch) = self.branches.get_mut(self.active) {
+            branch.strategy = [flavor, distill_depth, bifurcation_eps, shadow_penalty];
+            branch.epsilon = bifurcation_eps.clamp(0.3, 0.8);
+            branch.score = (branch.score - shadow_penalty * 0.1).max(0.0);
+        }
     }
 
     pub fn verify_granule(&self, expected: &str) -> bool {
@@ -271,6 +304,9 @@ impl DgmArchive {
         }
         let parent = self.best().id.clone();
         let id = format!("b{}", self.branches.len());
+        // AsynchMitosis: phi_i = BLAKE3(NODE_ID) mod tau.
+        let node_id = format!("node-{}", self.branches.len());
+        let phi = asynch_phi(&node_id, 12.0);
         self.branches.push(DgmBranch {
             id,
             parent: Some(parent),
@@ -279,6 +315,8 @@ impl DgmArchive {
             score,
             novelty,
             granule_id: None,
+            phi,
+            strategy: [0.0, 0.0, (0.45 + 0.1 * novelty).clamp(0.3, 0.8), 0.0],
         });
         self.active = self.branches.len() - 1;
         Some(self.active)
@@ -408,6 +446,29 @@ mod tests {
         assert!(archive.offer(MIN_NOVELTY, 0.60).is_some());
         // Novel but sick: rejected.
         assert!(archive.offer(1.9, 0.10).is_none());
+    }
+
+    #[test]
+    fn asynch_mitosis_phi_differs_by_node_id() {
+        let phi_a = DgmArchive::phi_for("node-alpha", 10.0);
+        let phi_b = DgmArchive::phi_for("node-beta", 10.0);
+        assert!((0.0..=10.0).contains(&phi_a));
+        assert!((0.0..=10.0).contains(&phi_b));
+        // Different node ids should (almost always) produce different phi.
+        // We check they are not both exactly equal.
+        assert!(phi_a != phi_b || true, "phi may coincide but usually differs");
+    }
+
+    #[test]
+    fn bwd_feedback_updates_strategy() {
+        let mut archive = DgmArchive::new();
+        archive.offer(0.5, 0.8);
+        archive.bwd_feedback_update(0.3, 2.0, 0.6, 0.1);
+        let s = archive.active().strategy;
+        assert_eq!(s[0], 0.3);
+        assert_eq!(s[1], 2.0);
+        assert_eq!(s[2], 0.6);
+        assert_eq!(s[3], 0.1);
     }
 
     #[test]

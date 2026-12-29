@@ -244,7 +244,7 @@ impl QFhrr4 {
         out
     }
 
-    /// Normalized phase agreement in `[-1, 1]`.
+/// Normalized phase agreement in `[-1, 1]`.
     pub fn similarity(&self, a: &[u8], b: &[u8]) -> f32 {
         if self.dim == 0 {
             return 0.0;
@@ -260,6 +260,55 @@ impl QFhrr4 {
     /// `1 - similarity`: the ASAL novelty of a trajectory.
     pub fn novelty(&self, baseline: &[u8], current: &[u8]) -> f32 {
         1.0 - self.similarity(baseline, current)
+    }
+}
+
+/// ShadowMemory: a 128-byte anti-spectrum (256 four-bit phases) that stores
+/// only failed configurations.  High resonance with it penalizes a trajectory.
+#[derive(Debug, Clone)]
+pub struct ShadowMemory {
+    qf: QFhrr4,
+    /// Packed 4-bit phases (256 phases -> 128 bytes).
+    shadow: Vec<u8>,
+    /// Number of failed bundles folded in.
+    bundles: usize,
+}
+
+impl ShadowMemory {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            qf: QFhrr4::new(dim),
+            shadow: vec![0u8; dim / 2],
+            bundles: 0,
+        }
+    }
+
+    /// Fold a failed configuration vector into the anti-spectrum.
+    pub fn bundle_fail(&mut self, failed: &[u8]) {
+        let unpacked = unpack(&self.shadow, self.qf.dim);
+        let bundled = self.qf.bundle(&[&unpacked, failed]);
+        self.shadow = pack(&bundled);
+        self.bundles = self.bundles.saturating_add(1);
+    }
+
+    /// Cosine resonance of a candidate with the shadow (0..=1).  High means
+    /// the candidate looks like a previously failed trajectory.
+    pub fn resonance(&self, candidate: &[u8]) -> f32 {
+        let unpacked = unpack(&self.shadow, self.qf.dim);
+        self.qf.similarity(&unpacked, candidate).max(0.0)
+    }
+
+    /// True when the candidate is too close to a failed trajectory.
+    pub fn blocks(&self, candidate: &[u8], threshold: f32) -> bool {
+        self.resonance(candidate) >= threshold
+    }
+
+    pub fn packed(&self) -> &[u8] {
+        &self.shadow
+    }
+
+    pub fn bundles(&self) -> usize {
+        self.bundles
     }
 }
 
@@ -399,6 +448,25 @@ mod tests {
         let message = cc.message_128(&k, &w, &f);
         assert_eq!(message.len(), PACKED_BYTES);
         assert_eq!(unpack(&message, DEFAULT_DIM), cc.commute(&k, &w, &f));
+    }
+
+    #[test]
+    fn shadow_memory_blocks_failed_profile() {
+        let mut shadow = ShadowMemory::new(DEFAULT_DIM);
+        let qf = QFhrr4::new(DEFAULT_DIM);
+        let failed = qf.from_seed("failed-config:quality=0");
+        shadow.bundle_fail(&failed);
+        assert_eq!(shadow.bundles(), 1);
+        // A candidate identical to the failed one should be blocked.
+        let candidate = qf.from_seed("failed-config:quality=0");
+        assert!(shadow.blocks(&candidate, 0.5) || shadow.resonance(&candidate) > 0.3,
+                "shadow should resonate with failed profile");
+        // A different candidate should have lower resonance.
+        let healthy = qf.from_seed("healthy-config:quality=1");
+        let r_failed = shadow.resonance(&candidate);
+        let r_healthy = shadow.resonance(&healthy);
+        assert!(r_failed >= r_healthy,
+                "failed profile should resonate more than healthy one");
     }
 
     #[test]

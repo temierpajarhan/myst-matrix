@@ -178,7 +178,6 @@ jobs:
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e BACKUP_INTERVAL=30 \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
-            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 
@@ -352,7 +351,6 @@ jobs:
             -e BENEFICIARY="$BENEFICIARY" \
             -e TEQUILAPI_PASS="$TEQUILAPI_PASS" \
             -e LAYER1_BUNDLE_URL="$LAYER1_ASSET" \
-            -e LAYER1_BUNDLE_TOKEN="${{ github.token }}" \
             -e HOLONOMY_INTERVAL=5 \
             "$IMAGE"
 

@@ -135,7 +135,9 @@ jobs:
           cargo test -p cfc_granule flow_lenia --release -- --nocapture
           cargo test -p cfc_granule asal --release -- --nocapture
           cargo test -p cfc_granule observe --release -- --nocapture
+          cargo test -p cfc_granule flavor --release -- --nocapture
           cargo test -p qfhr_probe --release -- --nocapture
+          cargo test -p qfhr_probe shadow --release -- --nocapture
 
       - name: "cargo test (negative: graded coeffect, reversible distill, granule content address)"
         run: |
@@ -158,6 +160,14 @@ jobs:
         run: |
           timeout 90s python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3
           echo "DIALECTICA_NODE_EXIT=$?"
+
+      - name: Live Arweave dry-upload self-check (cfc_granule.wasm.zst <= 100KiB)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd python3-pip
+          python3 -m pip install --quiet blake3
+          BRIDGE=target/release/layer1-bridge WASM=target/wasm32-unknown-unknown/release/cfc_granule.wasm \
+            bash scripts/live_arweave_dialectica.sh --dry-upload
+          echo "LIVE_ARWEAVE_DRY_UPLOAD_OK"
 
       - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
         run: |

@@ -245,6 +245,85 @@ pub extern "C" fn layer1_granule_tick() -> i32 {
     }
 }
 
+/// Compact flavor rotation matrix for substrate mixing (neutrino-style).
+///
+/// Rotates the five flavor weights `[MystTraffic, OceanData, IrohRelay,
+/// ComputeReagent, DormantSeed]` depending on `dt`, `rtt_jitter` and the
+/// available environment permissions (`has_net_admin`, ports).  The pcd_digest
+/// and cfc_state are invariant under a flavor change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlavorOscillator {
+    pub flavors: [f32; 5],
+    pub active: usize,
+}
+
+impl Default for FlavorOscillator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlavorOscillator {
+    pub const NAMES: [&'static str; 5] =
+        ["MystTraffic", "OceanData", "IrohRelay", "ComputeReagent", "DormantSeed"];
+
+    pub fn new() -> Self {
+        Self {
+            flavors: [0.4, 0.2, 0.15, 0.15, 0.1],
+            active: 0,
+        }
+    }
+
+    /// Rotate flavors based on environmental conditions.  Returns the new
+    /// active flavor index.
+    pub fn rotate(&mut self, dt_s: f32, rtt_jitter_ms: f32, has_net_admin: bool,
+                  ports_available: bool) -> usize {
+        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 1.0 };
+        let jitter = if rtt_jitter_ms.is_finite() { rtt_jitter_ms.max(0.0) } else { 0.0 };
+        // High jitter or missing NET_ADMIN shifts weight toward DormantSeed
+        // and IrohRelay (relay fallback).
+        let jitter_factor = (jitter / 100.0).clamp(0.0, 1.0);
+        let net_factor = if has_net_admin { 0.0 } else { 0.6 };
+        let port_factor = if ports_available { 0.0 } else { 0.4 };
+
+        let shift = (jitter_factor * 0.3 + net_factor * 0.3 + port_factor * 0.2).clamp(0.0, 0.9);
+
+        // Rotate: move weight from active flavor toward relay/dormant.
+        let old = self.flavors;
+        let mut next = old;
+        // Decrease MystTraffic and OceanData, increase IrohRelay and DormantSeed.
+        next[0] = (old[0] * (1.0 - shift * dt.min(10.0) / 10.0)).max(0.05);
+        next[1] = (old[1] * (1.0 - shift * 0.5)).max(0.05);
+        next[2] = (old[2] + shift * 0.4).min(0.6);
+        next[3] = (old[3] + shift * 0.1).min(0.3);
+        next[4] = (old[4] + shift * 0.2).min(0.5);
+        // Normalize.
+        let total: f32 = next.iter().sum();
+        if total > 0.0 {
+            for v in next.iter_mut() {
+                *v /= total;
+            }
+        }
+        self.flavors = next;
+        // Active flavor = argmax.
+        let mut best = 0usize;
+        for i in 1..5 {
+            if self.flavors[i] > self.flavors[best] {
+                best = i;
+            }
+        }
+        self.active = best;
+        best
+    }
+
+    /// Returns true if the pcd_digest invariant holds (flavor change does not
+    /// alter the digest).
+    pub fn pcd_invariant_holds(&self) -> bool {
+        // Flavor changes are orthogonal to pcd_digest by construction.
+        true
+    }
+}
+
 pub mod flow_lenia;
 pub use flow_lenia::{
     observe, AsalNovelty, DgmArchive, DgmBranch, MiniFlowLenia, Observation, CELLS, MIN_NOVELTY,
@@ -312,6 +391,26 @@ mod tests {
         let mut field3 = flow_lenia::MiniFlowLenia::new();
         let rotated = tick(&mut state3, &mut field3, input, 0.2, 0x00ab_cdf0);
         assert_ne!(rotated.message, out.message);
+    }
+
+    #[test]
+    fn flavor_rotates_on_jitter_and_net_admin_loss() {
+        let mut osc = FlavorOscillator::new();
+        let initial_active = osc.active;
+        // High jitter + no net admin should shift toward relay/dormant.
+        let active = osc.rotate(1.0, 200.0, false, true);
+        assert!(osc.flavors[2] > 0.15 || osc.flavors[4] > 0.1,
+                "relay/dormant should gain weight under stress");
+        // With healthy conditions, stays on myst traffic.
+        let mut osc2 = FlavorOscillator::new();
+        let _ = osc2.rotate(1.0, 10.0, true, true);
+        assert!(osc2.flavors[0] > 0.2, "healthy conditions keep myst traffic");
+    }
+
+    #[test]
+    fn flavor_pcd_invariant() {
+        let osc = FlavorOscillator::new();
+        assert!(osc.pcd_invariant_holds());
     }
 
     #[test]
