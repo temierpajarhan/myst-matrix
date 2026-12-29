@@ -17,6 +17,9 @@
 set -euo pipefail
 
 MODE="${1:---dry-upload}"
+# Resolve matrix/ directory (storage.py lives there) regardless of CWD.
+MATRIX_DIR="$(cd "$(dirname "$0")/../matrix" && pwd)"
+export MATRIX_DIR
 REAL_UPLOAD=0
 if [ "$MODE" = "--real-upload" ]; then
   REAL_UPLOAD=1
@@ -58,7 +61,7 @@ if [ "$REAL_UPLOAD" = "1" ]; then
   # 4) Upload via orchestrator storage (arweave://). Use the python storage module.
   TX_ID=$(python3 - "$ZST" <<'PY'
 import os, sys
-sys.path.insert(0, "matrix")
+sys.path.insert(0, os.environ.get("MATRIX_DIR", "matrix"))
 import storage
 url = storage.upload(sys.argv[1], "arweave://")
 print(url.replace("arweave://", ""))
@@ -71,7 +74,7 @@ PY
   DL="$TMPDIR/downloaded.wasm.zst"
   python3 - "$TX_ID" "$DL" <<'PY'
 import sys
-sys.path.insert(0, "matrix")
+sys.path.insert(0, os.environ.get("MATRIX_DIR", "matrix"))
 import storage
 storage.download("arweave://" + sys.argv[1], sys.argv[2])
 print("downloaded", sys.argv[2])
