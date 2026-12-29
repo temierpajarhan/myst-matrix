@@ -52,10 +52,8 @@ async fn run_async(args: &[String]) -> Result<()> {
     res
 }
 
-async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, key: &[u8]) -> Result<()> {
+async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, _key: &[u8]) -> Result<()> {
     println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
 
     let topic = topic_for_slot(&DIGEST, gen);
     let mut subscriber = gossip.subscribe(iroh_gossip::TopicId::from_bytes(topic), vec![])
@@ -101,7 +99,7 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
     }
 
     // Compute bwd_feedback for gen+1.
-    let (_d, feedback) = reversible_distill::fwd(&payload, gen + 1);
+    let (_, feedback) = reversible_distill::fwd(&payload, gen + 1);
 
     // Broadcast feedback.
     let mut msg = b"F:".to_vec();
@@ -117,8 +115,6 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
         "stale_rejected": stale_rejected,
         "feedback_bytes": feedback.len(),
     }));
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
     // Give plus time to receive.
     tokio::time::sleep(Duration::from_secs(2)).await;
     Ok(())
@@ -176,7 +172,5 @@ async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8
         "mutated_bytes": mutated.len(),
         "peer": peer.to_string(),
     }));
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
     Ok(())
 }
