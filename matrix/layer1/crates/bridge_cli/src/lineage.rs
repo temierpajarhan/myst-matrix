@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use epoch_crypto::{state_pcd_digest, CoeffectBudget, EpochId, SlotAuthority};
+use epoch_crypto::{state_pcd_digest, CoeffectBudget, EpochId, RevocationRegistry, SlotAuthority};
 use serde_json::{json, Value};
 use qfhr_probe::{ChiralCommutator, DEFAULT_DIM};
 use swarm_gossip::Envelope;
