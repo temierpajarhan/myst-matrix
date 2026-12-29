@@ -601,26 +601,62 @@ def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
 # --- ANS-104 data items ---------------------------------------------------
 def _deep_hash(item) -> bytes:
     if isinstance(item, list):
-        acc = hashlib.sha384(b"list" + len(item).to_bytes(32, "little")).digest()
+        acc = hashlib.sha384(("list" + str(len(item))).encode("ascii")).digest()
         for chunk in item:
             acc = hashlib.sha384(acc + _deep_hash(chunk)).digest()
         return acc
-    return hashlib.sha384(b"blob" + len(item).to_bytes(32, "little") + item).digest()
+    tag = ("blob" + str(len(item))).encode("ascii")
+    return hashlib.sha384(hashlib.sha384(tag).digest() + hashlib.sha384(item).digest()).digest()
+
+
+def _write_varlong(out: bytearray, n: int) -> None:
+    m = n * 2 if n >= 0 else -n * 2 - 1
+    while True:
+        b = m & 0x7F
+        m >>= 7
+        if m:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return
+
+
+def _read_varlong(data: bytes, pos: int):
+    n = 0
+    k = 0
+    while True:
+        if pos >= len(data):
+            raise ValueError("varint ran off the end of the buffer")
+        b = data[pos]
+        pos += 1
+        n += (b & 0x7F) << k
+        if not (b & 0x80):
+            break
+        k += 7
+    value = (n >> 1) ^ -(n & 1)
+    return value, pos
 
 
 def _encode_tags(tags) -> bytes:
-    out = b""
+    if not tags:
+        return b""
+    out = bytearray()
+    _write_varlong(out, len(tags))
     for name, value in tags:
         n = name.encode("utf-8") if isinstance(name, str) else name
         v = value.encode("utf-8") if isinstance(value, str) else value
-        out += len(n).to_bytes(8, "little") + n + len(v).to_bytes(8, "little") + v
-    return out
+        _write_varlong(out, len(n))
+        out.extend(n)
+        _write_varlong(out, len(v))
+        out.extend(v)
+    _write_varlong(out, 0)
+    return bytes(out)
 
 
 def _signing_message(sig_type: int, owner: bytes, tags_bytes: bytes, data: bytes) -> bytes:
     if sig_type not in _SIG_NAMES:
         raise ValueError(f"unsupported ANS-104 signature type {sig_type}")
-    raw = _deep_hash([b"dataitem", b"1", _SIG_NAMES[sig_type].encode("ascii"),
+    raw = _deep_hash([b"dataitem", b"1", str(sig_type).encode("ascii"),
                       owner, b"", b"", tags_bytes, data])
     # Turbo/Solana (sig type 4) signs the hex encoding of the deep hash, not
     # the raw bytes. See @ardrive/turbo-upload: type 4 signs hex.
@@ -686,16 +722,19 @@ def parse_ans104(raw: bytes) -> dict:
     pos += tags_len
     tags = []
     walk = 0
-    for _ in range(tag_count):
-        n_len = int.from_bytes(tags_bytes[walk:walk + 8], "little")
-        walk += 8
-        name = tags_bytes[walk:walk + n_len].decode("utf-8")
-        walk += n_len
-        v_len = int.from_bytes(tags_bytes[walk:walk + 8], "little")
-        walk += 8
-        value = tags_bytes[walk:walk + v_len].decode("utf-8")
-        walk += v_len
-        tags.append((name, value))
+    if tags_bytes:
+        count, walk = _read_varlong(tags_bytes, walk)
+        for _ in range(count):
+            n_len, walk = _read_varlong(tags_bytes, walk)
+            name = tags_bytes[walk:walk + n_len].decode("utf-8")
+            walk += n_len
+            v_len, walk = _read_varlong(tags_bytes, walk)
+            value = tags_bytes[walk:walk + v_len].decode("utf-8")
+            walk += v_len
+            tags.append((name, value))
+        # terminating zero
+        if walk < len(tags_bytes):
+            _term, walk = _read_varlong(tags_bytes, walk)
     return {"sig_type": sig_type, "signature": signature, "owner": owner, "target": target,
             "anchor": anchor, "tags": tags, "tags_bytes": tags_bytes,
             "data": raw[pos:], "id": _b64url_encode(hashlib.sha256(signature).digest())}
