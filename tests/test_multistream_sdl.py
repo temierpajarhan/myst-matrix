@@ -80,7 +80,7 @@ class CryptoOnlySdlTest(unittest.TestCase):
         layer1 = doc["services"]["layer1"]
         self.assertEqual(layer1["image"], "ghcr.io/example/myst-mutator:test")
         joined = " ".join(layer1["args"]) + "\n" + "\n".join(layer1["env"])
-        self.assertIn("layer1-latest/layer1-release-linux-amd64.tar.gz", joined)
+        self.assertIn("/layer1-bridge", joined)
         self.assertIn("swarm-tick", joined)
         self.assertIn("cfc_granule.wasm", joined)
         self.assertIn("cfc_state.bin", joined)

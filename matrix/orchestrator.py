@@ -36,6 +36,57 @@ import urllib.request
 from decimal import Decimal, InvalidOperation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0,
+                        safe_exit: bool = False, supported=None) -> str:
+    """Dynamic MYST_SERVICES profile (Block 2).
+
+    supported: set of service names actually available in myst:1.43.8.
+    """
+    if supported is None:
+        supported = {"wireguard", "data_transfer", "scraping"}
+    if safe_exit:
+        return "data_transfer,scraping"
+    high_jitter = (rtt_jitter_ms or 0) > 50
+    if nat_mode != "full_cone" or high_jitter:
+        base = ["data_transfer", "scraping"]
+        # vless/openvpn only if supported
+        for extra in ("vless", "openvpn"):
+            if extra in supported:
+                base.append(extra)
+        return ",".join(base)
+    base = ["wireguard", "data_transfer", "scraping"]
+    for extra in ("vless", "openvpn"):
+        if extra in supported:
+            base.append(extra)
+    return ",".join(base)
+
+
+# Registry of active public IPv4 used by MystTraffic slots.
+# Maps public_ip -> slot_id that currently owns it.
+ACTIVE_MYST_IPS = {}
+
+
+def myst_ip_taken(public_ip: str, slot_id: str) -> bool:
+    """Return True if public_ip is already owned by another active Myst slot."""
+    owner = ACTIVE_MYST_IPS.get(public_ip)
+    return owner is not None and owner != slot_id
+
+
+def register_myst_ip(public_ip: str, slot_id: str) -> None:
+    ACTIVE_MYST_IPS[public_ip] = slot_id
+
+
+def release_myst_ip(public_ip: str, slot_id: str) -> None:
+    if ACTIVE_MYST_IPS.get(public_ip) == slot_id:
+        del ACTIVE_MYST_IPS[public_ip]
+
+
+def myst_ip_flavor_for_duplicate() -> str:
+    """When a duplicate IP is detected, FlavorOscillator should pick another flavor."""
+    return "IrohRelay"
+
 sys.path.insert(0, HERE)
 import storage  # noqa: E402
 

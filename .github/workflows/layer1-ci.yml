@@ -8,6 +8,12 @@ on:
       - "matrix/orchestrator.py"
       - ".github/workflows/layer1-ci.yml"
   workflow_dispatch:
+    inputs:
+      real_arweave_upload:
+        description: "Run a live Arweave upload (costs AR)"
+        required: false
+        default: "false"
+        type: boolean
 
 permissions:
   contents: write
@@ -177,6 +183,17 @@ jobs:
           BRIDGE=target/release/layer1-bridge WASM=target/wasm32-unknown-unknown/release/cfc_granule.wasm \
             bash ../../scripts/live_arweave_dialectica.sh --dry-upload
           echo "LIVE_ARWEAVE_DRY_UPLOAD_OK"
+
+      - name: Live Arweave real upload (optional, workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.real_arweave_upload == true
+        env:
+          ARWEAVE_KEY: ${{ secrets.ARWEAVE_KEY }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd python3-pip
+          python3 -m pip install --quiet blake3
+          BRIDGE=target/release/layer1-bridge WASM=target/wasm32-unknown-unknown/release/cfc_granule.wasm \
+            bash ../../scripts/live_arweave_dialectica.sh --real-upload
+          echo "LIVE_ARWEAVE_REAL_UPLOAD_OK"
 
       - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
         run: |

@@ -571,6 +571,34 @@ push_state() {
   return 1
 }
 
+# Dynamic MYST_SERVICES profile selection (Block 2).
+select_myst_services() {
+  if [ -n "${MYST_SERVICES:-}" ]; then
+    echo "$MYST_SERVICES"
+    return
+  fi
+  # Safe exit for home nodes: only data_transfer + scraping, no VPN exit.
+  if [ "${MYST_SAFE_EXIT:-0}" = "1" ]; then
+    echo "data_transfer,scraping"
+    return
+  fi
+  _nat="${NAT_MODE:-full_cone}"
+  _jitter="${RTT_JITTER_MS:-0}"
+  # high jitter / UDP loss -> TCP/stable services only
+  _high_jitter=0
+  if awk "BEGIN{exit !($_jitter > 50)}" 2>/dev/null; then _high_jitter=1; fi
+  if [ "$_nat" != "full_cone" ] || [ "$_high_jitter" = "1" ]; then
+    # vless/openvpn only if supported; default stable set
+    echo "data_transfer,scraping"
+  else
+    echo "wireguard,data_transfer,scraping"
+  fi
+}
+
+MYST_SERVICES="$(select_myst_services)"
+export MYST_SERVICES
+log "MYST_SERVICES=$MYST_SERVICES"
+
 launch_myst() {
   MYST_BIN="${MYST_BIN:-/usr/bin/myst}"
   [ -x "$MYST_BIN" ] || MYST_BIN="$(command -v myst)"

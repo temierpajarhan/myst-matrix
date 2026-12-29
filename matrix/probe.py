@@ -16,6 +16,7 @@ import os
 import socket
 import struct
 import sys
+import time
 import tempfile
 import urllib.request
 
@@ -58,6 +59,43 @@ def _ssl_context():
     return ctx
 
 
+def _parse_xor_mapped(data: bytes, txid: bytes) -> tuple:
+    """Parse XOR-MAPPED-ADDRESS from a STUN binding response.
+
+    Returns (ip_str, port_int) or (None, None).
+    """
+    if len(data) < 20:
+        return None, None
+    magic = 0x2112A442
+    try:
+        msg_type, length, cookie, rx_txid = struct.unpack("!HHI12s", data[:20])
+    except struct.error:
+        return None, None
+    if msg_type != 0x0101 or cookie != magic or rx_txid != txid:
+        return None, None
+    offset = 20
+    end = 20 + length
+    while offset + 4 <= end and offset + 4 <= len(data):
+        attr_type, attr_len = struct.unpack("!HH", data[offset:offset + 4])
+        value_start = offset + 4
+        value_end = value_start + attr_len
+        if attr_type == 0x0020 and attr_len >= 8:  # XOR-MAPPED-ADDRESS
+            # RFC 5389: reserved byte then family byte.
+            family = data[value_start + 1] if value_start + 1 < len(data) else 0
+            if family == 0x01:  # IPv4
+                xport = struct.unpack("!H", data[value_start + 2:value_start + 4])[0]
+                port = xport ^ (magic >> 16)
+                xaddr = struct.unpack("!I", data[value_start + 4:value_start + 8])[0]
+                addr = xaddr ^ magic
+                ip = socket.inet_ntoa(struct.pack("!I", addr))
+                return ip, port
+        # attributes are padded to 4-byte boundary
+        offset = value_start + attr_len
+        if attr_len % 4:
+            offset += 4 - (attr_len % 4)
+    return None, None
+
+
 def stun_binding(server: str, port: int, timeout: float = TIMEOUT) -> bool:
     sock = None
     try:
@@ -76,6 +114,82 @@ def stun_binding(server: str, port: int, timeout: float = TIMEOUT) -> bool:
     finally:
         if sock is not None:
             sock.close()
+
+
+def stun_nat_type(server1: str = "stun.l.google.com", port1: int = 19302,
+                  server2: str = "stun1.l.google.com", port2: int = 19302,
+                  timeout: float = TIMEOUT) -> dict:
+    """Two-server STUN NAT classifier (RFC 5389).
+
+    Uses ONE bound local UDP socket to two different STUN servers/ports and
+    compares the XOR-MAPPED-ADDRESS (external IP + port) returned by each.
+
+    Returns dict with keys: nat_type (full_cone|symmetric|blocked),
+    public_ip, mapped_port_1, mapped_port_2.
+    """
+    result = {"nat_type": "blocked", "public_ip": None,
+              "mapped_port_1": None, "mapped_port_2": None}
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("", 0))
+        sock.settimeout(timeout)
+        txid1 = os.urandom(12)
+        txid2 = os.urandom(12)
+        msg1 = struct.pack("!HHI", 0x0001, 0x0000, 0x2112A442) + txid1
+        msg2 = struct.pack("!HHI", 0x0001, 0x0000, 0x2112A442) + txid2
+        sock.sendto(msg1, (server1, port1))
+        sock.sendto(msg2, (server2, port2))
+        # Collect up to two responses.
+        responses = {}
+        deadline = time.time() + timeout if False else None
+        import time as _t
+        end = _t.time() + timeout
+        while _t.time() < end and len(responses) < 2:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            # Match by txid.
+            if len(data) >= 20:
+                _, _, _, rx_txid = struct.unpack("!HHI12s", data[:20])
+                if rx_txid == txid1:
+                    responses[1] = (data, txid1)
+                elif rx_txid == txid2:
+                    responses[2] = (data, txid2)
+        # Parse.
+        ip1, port1m = (None, None)
+        ip2, port2m = (None, None)
+        if 1 in responses:
+            ip1, port1m = _parse_xor_mapped(responses[1][0], responses[1][1])
+        if 2 in responses:
+            ip2, port2m = _parse_xor_mapped(responses[2][0], responses[2][1])
+        result["mapped_port_1"] = port1m
+        result["mapped_port_2"] = port2m
+        if ip1 is None and ip2 is None:
+            result["nat_type"] = "blocked"
+            return result
+        # Pick whichever IP we got.
+        public_ip = ip1 if ip1 is not None else ip2
+        result["public_ip"] = public_ip
+        if port1m is not None and port2m is not None:
+            if port1m == port2m:
+                result["nat_type"] = "full_cone"
+            else:
+                result["nat_type"] = "symmetric"
+        elif port1m is not None or port2m is not None:
+            # Only one response: treat as blocked-ish (conservative).
+            result["nat_type"] = "blocked"
+        return result
+    except Exception:
+        result["nat_type"] = "blocked"
+        return result
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 def tcp_ping(host: str, port: int, timeout: float = TIMEOUT) -> bool:
@@ -108,6 +222,53 @@ def ip_info() -> dict:
         except Exception:
             pass
     return out
+
+
+def host_resources() -> dict:
+    """Real host resources: cpu_cores, ram_mb, has_net_admin, ip_type, public_ip."""
+    import os as _os
+    cpu_cores = _os.cpu_count() or 1
+    # RAM from /proc/meminfo
+    ram_mb = 0
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    kb = int(parts[1])
+                    ram_mb = kb // 1024
+                    break
+    except Exception:
+        ram_mb = 0
+    # has_net_admin: check CAP_NET_ADMIN in CapEff (bit 12).
+    has_net_admin = False
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("CapEff:"):
+                    cap = int(line.split()[1], 16)
+                    has_net_admin = bool(cap & (1 << 12))
+                    break
+    except Exception:
+        has_net_admin = (_os.geteuid() == 0)
+    # ip_type via ip_info hosting flag (best-effort, real lookup).
+    info = ip_info()
+    hosting = info.get("hosting")
+    if hosting is True:
+        ip_type = "hosting"
+    elif hosting is False:
+        ip_type = "residential"
+    else:
+        ip_type = "unknown"
+    return {
+        "cpu_cores": cpu_cores,
+        "ram_mb": ram_mb,
+        "has_net_admin": has_net_admin,
+        "ip_type": ip_type,
+        "public_ip": info.get("ip"),
+        "isp": info.get("isp"),
+        "org": info.get("org"),
+    }
 
 
 def rpc_chain_id(url: str):
@@ -156,6 +317,7 @@ def ocean_health(base: str = OCEAN_HEALTH_URL) -> bool:
 
 def main() -> int:
     info = ip_info()
+    nat = stun_nat_type()
     udp_ok = stun_binding(STUN_SERVER, STUN_PORT)
     nats_ok = tcp_ping(NATS_HOST, NATS_PORT)
     rpc_ok = True
@@ -164,8 +326,17 @@ def main() -> int:
         rpc_detail = rpc_chain_id(RPC_PROXY)
         rpc_ok = rpc_detail is not None
     ocean_ok = ocean_health()
+    resources = host_resources()
     result = {
         "ip": info,
+        "nat": nat,
+        "nat_type": nat.get("nat_type"),
+        "public_ip": nat.get("public_ip") or info.get("ip"),
+        "host_resources": resources,
+        "cpu_cores": resources["cpu_cores"],
+        "ram_mb": resources["ram_mb"],
+        "has_net_admin": resources["has_net_admin"],
+        "ip_type": resources["ip_type"],
         "udp_ok": udp_ok,
         "stun": f"{STUN_SERVER}:{STUN_PORT}",
         "nats_ok": nats_ok,

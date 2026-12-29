@@ -213,6 +213,12 @@ jobs:
           fi
           echo "port 4050 is loopback-only inside nodeA"
 
+      - name: Log myst:1.43.8 available services (TequilAPI /services + cli help)
+        run: |
+          docker exec nodeA sh -c 'myst service --help 2>&1 || true' | head -80 || true
+          docker exec nodeA sh -c 'curl -s http://127.0.0.1:4050/services 2>/dev/null || true' | head -200 || true
+          echo "MYST_SERVICES_LOG_DONE"
+
       - name: Verify live Holonomy in nodeA (layer1-latest download, cfc_state, holonomy-outbox.jsonl)
         run: |
           OUTBOX_OK=0

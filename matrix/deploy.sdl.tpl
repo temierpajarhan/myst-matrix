@@ -65,7 +65,6 @@ services:
       - "NODE_ID={{NODE_ID}}"
       - "OCEAN_HEALTH_URL=http://ocean:8000,http://127.0.0.1:8000"
       - "CAPSULE_BUS={{CAPSULE_BUS}}"
-      - "LAYER1_RELEASE_URL={{LAYER1_RELEASE_URL}}"
     command:
       - "/bin/sh"
       - "-c"
@@ -73,15 +72,10 @@ services:
       - >-
         set -u;
         mkdir -p /tmp/layer1;
-        if [ ! -x /tmp/layer1/layer1-bridge ]; then
-          curl -fsSL "$LAYER1_RELEASE_URL" -o /tmp/layer1/release.tar.gz
-          && tar -C /tmp/layer1 -xzf /tmp/layer1/release.tar.gz
-          && chmod +x /tmp/layer1/layer1-bridge
-          || echo "layer1 release download failed" >&2;
-        fi;
-        if [ -x /tmp/layer1/layer1-bridge ] && [ -s /tmp/layer1/cfc_granule.wasm ] && [ ! -s /tmp/layer1/cfc_granule.cwasm ]; then
-          /tmp/layer1/layer1-bridge --op granule-cwasm --file /tmp/layer1/cfc_granule.wasm --out /tmp/layer1/cfc_granule.cwasm || true;
-        fi;
+        cp /layer1-bridge /tmp/layer1/layer1-bridge 2>/dev/null || true;
+        cp /cfc_granule.wasm /tmp/layer1/cfc_granule.wasm 2>/dev/null || true;
+        cp /cfc_granule.cwasm /tmp/layer1/cfc_granule.cwasm 2>/dev/null || true;
+        chmod +x /tmp/layer1/layer1-bridge 2>/dev/null || true;
         while true; do
           if [ -x /tmp/layer1/layer1-bridge ] && [ -s /tmp/layer1/cfc_granule.cwasm ]; then
             OCEAN=0; for U in $(echo "$OCEAN_HEALTH_URL" | tr ',' ' '); do if curl -sf --max-time 4 "$U/" 2>/dev/null | grep -q '"version"'; then OCEAN=1; break; fi; done;
