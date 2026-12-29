@@ -175,7 +175,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq zstd python3-pip
           python3 -m pip install --quiet blake3
           BRIDGE=target/release/layer1-bridge WASM=target/wasm32-unknown-unknown/release/cfc_granule.wasm \
-            bash scripts/live_arweave_dialectica.sh --dry-upload
+            bash ../../scripts/live_arweave_dialectica.sh --dry-upload
           echo "LIVE_ARWEAVE_DRY_UPLOAD_OK"
 
       - name: Package cfc_granule.wasm.zst for 0-dollar Arweave (<= 100 KiB)
