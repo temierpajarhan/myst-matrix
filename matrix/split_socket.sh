@@ -25,6 +25,13 @@ if [ -z "$REMOTE_IP" ]; then
   exit 2
 fi
 
+echo "# --- sysctl tuning for WireGuard/QUIC and Quality Oracle ---"
+echo "sysctl -w net.core.rmem_max=26214400"
+echo "sysctl -w net.core.wmem_max=26214400"
+echo "sysctl -w net.core.default_qdisc=fq"
+echo "modprobe tcp_bbr || true"
+echo "sysctl -w net.ipv4.tcp_congestion_control=bbr"
+
 cat <<EOF
 # --- WireGuard lens tunnel (Oracle Free white IP -> target node) ---
 [Interface]

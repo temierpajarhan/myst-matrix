@@ -584,15 +584,18 @@ select_myst_services() {
   fi
   _nat="${NAT_MODE:-full_cone}"
   _jitter="${RTT_JITTER_MS:-0}"
+  _supported="${MYST_SUPPORTED_SERVICES:-wireguard,data_transfer,scraping}"
   # high jitter / UDP loss -> TCP/stable services only
   _high_jitter=0
   if awk "BEGIN{exit !($_jitter > 50)}" 2>/dev/null; then _high_jitter=1; fi
   if [ "$_nat" != "full_cone" ] || [ "$_high_jitter" = "1" ]; then
-    # vless/openvpn only if supported; default stable set
-    echo "data_transfer,scraping"
+    _out="data_transfer,scraping"
   else
-    echo "wireguard,data_transfer,scraping"
+    _out="wireguard,data_transfer,scraping"
   fi
+  # monitoring where supported
+  case ",$_supported," in *,monitoring,*) _out="$_out,monitoring" ;; esac
+  echo "$_out"
 }
 
 MYST_SERVICES="$(select_myst_services)"
@@ -729,6 +732,34 @@ init_node() {
   return 0
 }
 
+active_client_sessions() {
+  TEQUILAPI="$TEQUILAPI" TEQUILAPI_USER="${TEQUILAPI_USER:-myst}" TEQUILAPI_PASS="${TEQUILAPI_PASS:-}" python3 - <<'PY'
+import base64, json, os, urllib.request
+base = os.environ.get("TEQUILAPI", "http://127.0.0.1:4050").rstrip("/")
+user = os.environ.get("TEQUILAPI_USER", "myst")
+pw = os.environ.get("TEQUILAPI_PASS", "")
+headers = {}
+if pw:
+    token = base64.b64encode(f"{user}:{pw}".encode()).decode()
+    headers["Authorization"] = f"Basic {token}"
+n = 0
+try:
+    req = urllib.request.Request(base + "/sessions", headers=headers)
+    with urllib.request.urlopen(req, timeout=3) as r:
+        data = json.loads(r.read() or b"{}")
+    sessions = data.get("sessions") if isinstance(data, dict) else data
+    if isinstance(sessions, list):
+        active = [s for s in sessions if isinstance(s, dict) and
+                  str(s.get("status", "")).lower() in ("active", "connected", "running")]
+        n = len(active) if active else 0
+        if not any(isinstance(s, dict) and "status" in s for s in sessions):
+            n = len(sessions)
+except Exception:
+    n = 0
+print(n)
+PY
+}
+
 SLEEP_PID=""
 sleep_interruptible() {
   sleep "$1" &
@@ -820,7 +851,13 @@ while true; do
 
   PUSH_TIMER=$((PUSH_TIMER + 15))
   if [ "$PUSH_TIMER" -ge "$BACKUP_INTERVAL" ]; then
-    push_state "periodic" || true
-    PUSH_TIMER=0
+    _active_sessions="$(active_client_sessions 2>/dev/null || echo 0)"
+    case "$_active_sessions" in ''|*[!0-9]*) _active_sessions=0 ;; esac
+    if [ "${_active_sessions:-0}" -gt 0 ]; then
+      log "QoS: active client sessions ($_active_sessions); deferring state-bundle push"
+    else
+      push_state "periodic" || true
+      PUSH_TIMER=0
+    fi
   fi
 done

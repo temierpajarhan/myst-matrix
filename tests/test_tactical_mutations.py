@@ -3,6 +3,7 @@
 split_socket rules, Ocean resource threshold."""
 import os
 import sys
+import json
 import subprocess
 import unittest
 from unittest.mock import patch, MagicMock
@@ -167,6 +168,12 @@ class TestSplitSocketRules(unittest.TestCase):
         self.assertIn("23000", text)
         self.assertIn("443", text)
         self.assertIn("MASQUERADE", text)
+        with open(os.path.join(ROOT, "matrix", "split_socket.sh"), encoding="utf-8") as fh:
+            src = fh.read()
+        for token in ("net.core.rmem_max=26214400", "net.core.wmem_max=26214400",
+                      "net.core.default_qdisc=fq", "modprobe tcp_bbr",
+                      "net.ipv4.tcp_congestion_control=bbr"):
+            self.assertIn(token, src)
 
 
 class TestOceanThreshold(unittest.TestCase):
@@ -178,6 +185,36 @@ class TestOceanThreshold(unittest.TestCase):
         r = probe.host_resources()
         for k in ("cpu_cores", "ram_mb", "has_net_admin", "ip_type", "public_ip"):
             self.assertIn(k, r)
+
+
+class TestRewardFeedback(unittest.TestCase):
+    def test_fallback_zeros(self):
+        with patch("orchestrator.urllib.request.urlopen", side_effect=Exception("boom")):
+            r = orchestrator.reward_feedback("http://127.0.0.1:4050")
+        self.assertEqual(r, {"earned_myst_per_hour": 0.0,
+                            "active_sessions": 0,
+                            "connect_fail_rate": 0.0})
+
+    def test_direct_payload(self):
+        import io
+        payload = {"earned_myst_per_hour": 1.5, "active_sessions": 3, "connect_fail_rate": 0.25}
+        cm = MagicMock()
+        cm.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        cm.__enter__.return_value.status = 200
+        with patch("orchestrator.urllib.request.urlopen", return_value=cm):
+            r = orchestrator.reward_feedback("http://127.0.0.1:4050")
+        self.assertEqual(r["earned_myst_per_hour"], 1.5)
+        self.assertEqual(r["active_sessions"], 3)
+        self.assertEqual(r["connect_fail_rate"], 0.25)
+
+
+class TestZeroJitterQos(unittest.TestCase):
+    def test_entrypoint_has_qos(self):
+        with open(os.path.join(ROOT, "matrix", "entrypoint.sh"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("active_client_sessions", text)
+        self.assertIn("deferring state-bundle push", text)
+        self.assertIn("active_sessions", text)
 
 
 if __name__ == "__main__":

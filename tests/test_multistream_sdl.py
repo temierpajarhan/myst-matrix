@@ -158,6 +158,10 @@ class CryptoOnlySdlTest(unittest.TestCase):
         self.assertIn("chmod 700 /run/myst-tmpfs /run/myst-tmpfs/urnetwork", text)
         self.assertIn("/opt/ocean.env", text)
         self.assertIn("PRIVATE_KEY=${ocean_private_key}", text)
+        for token in ("net.core.rmem_max=26214400", "net.core.wmem_max=26214400",
+                      "net.core.default_qdisc=fq", "modprobe tcp_bbr",
+                      "net.ipv4.tcp_congestion_control=bbr"):
+            self.assertIn(token, text)
         self.assertIn("DB_TYPE=sqlite", text)
         self.assertIn("P2P_ipV4BindTcpPort=9000", text)
         self.assertIn("P2P_ipV4BindWsPort=9001", text)

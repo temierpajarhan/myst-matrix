@@ -68,6 +68,12 @@ write_files:
       BITPING_EMAIL=${bitping_email}
       BITPING_PASSWORD=${bitping_password}
 runcmd:
+  # Kernel/network tuning for WireGuard + QUIC and Quality Oracle UDP buffers.
+  - sysctl -w net.core.rmem_max=26214400
+  - sysctl -w net.core.wmem_max=26214400
+  - sysctl -w net.core.default_qdisc=fq
+  - modprobe tcp_bbr || true
+  - sysctl -w net.ipv4.tcp_congestion_control=bbr
   - systemctl enable --now docker
   # Shared RAM-backed root for all streams: myst state + ocean db + urnetwork jwt + logs.
   - mkdir -p /run/myst-tmpfs/myst /run/myst-tmpfs/ocean-db /run/myst-tmpfs/urnetwork /run/myst-tmpfs/bitping

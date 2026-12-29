@@ -215,8 +215,14 @@ jobs:
 
       - name: Log myst:1.43.8 available services (TequilAPI /services + cli help)
         run: |
-          docker exec nodeA sh -c 'myst service --help 2>&1 || true' | head -80 || true
-          docker exec nodeA sh -c 'curl -s http://127.0.0.1:4050/services 2>/dev/null || true' | head -200 || true
+          echo "=== myst service --help ==="
+          docker exec nodeA sh -c 'myst service --help 2>&1 || true' | head -120 || true
+          echo "=== TequilAPI endpoints ==="
+          for p in /healthcheck /services /sessions /sessions/stats-aggregated /node/provider/service-earnings /node/provider/sessions-count?range=1d /node/provider/sessions?range=1d /sessions-connectivity-status; do
+            echo "--- $p ---"
+            docker exec nodeA sh -c "curl -s 'http://127.0.0.1:4050$p' 2>/dev/null || true" | head -c 800 || true
+            echo
+          done
           echo "MYST_SERVICES_LOG_DONE"
 
       - name: Verify live Holonomy in nodeA (layer1-latest download, cfc_state, holonomy-outbox.jsonl)

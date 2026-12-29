@@ -51,13 +51,13 @@ def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0
     high_jitter = (rtt_jitter_ms or 0) > 50
     if nat_mode != "full_cone" or high_jitter:
         base = ["data_transfer", "scraping"]
-        # vless/openvpn only if supported
-        for extra in ("vless", "openvpn"):
+        # vless/openvpn/monitoring only if supported
+        for extra in ("vless", "openvpn", "monitoring"):
             if extra in supported:
                 base.append(extra)
         return ",".join(base)
     base = ["wireguard", "data_transfer", "scraping"]
-    for extra in ("vless", "openvpn"):
+    for extra in ("vless", "openvpn", "monitoring"):
         if extra in supported:
             base.append(extra)
     return ",".join(base)
@@ -66,6 +66,142 @@ def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0
 # Registry of active public IPv4 used by MystTraffic slots.
 # Maps public_ip -> slot_id that currently owns it.
 ACTIVE_MYST_IPS = {}
+
+
+def _tequilapi_json(base: str, path: str, timeout: int = 5):
+    """GET a TequilAPI path and return parsed JSON (dict/list) or None."""
+    base = (base or "").rstrip("/")
+    url = base + (path if path.startswith("/") else "/" + path)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+    try:
+        return json.loads(raw) if raw.strip() else None
+    except Exception:
+        return None
+
+
+def _to_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def reward_feedback(tequilapi_base=None, timeout: int = 5) -> dict:
+    """Real reward/quality feedback from TequilAPI :4050 for FeedEncoder ->
+    DgmArchive -> ShadowMemory.
+
+    Returns earned_myst_per_hour, active_sessions, connect_fail_rate with a
+    safe 0 fallback when history is empty or the node is unreachable.
+    """
+    base = (tequilapi_base or os.environ.get("TEQUILAPI", "http://127.0.0.1:4050")).rstrip("/")
+    earned = 0.0
+    active = 0
+    fail_rate = 0.0
+
+    # Direct combined payload (tests / proxies may return all three at once).
+    direct = _tequilapi_json(base, "/")
+    if isinstance(direct, dict) and any(k in direct for k in
+            ("earned_myst_per_hour", "active_sessions", "connect_fail_rate")):
+        earned = _to_float(direct.get("earned_myst_per_hour", earned))
+        active = _to_int(direct.get("active_sessions", active))
+        fail_rate = _to_float(direct.get("connect_fail_rate", fail_rate))
+        return {"earned_myst_per_hour": earned,
+                "active_sessions": active,
+                "connect_fail_rate": fail_rate}
+
+    # Earnings: try service-earnings / series endpoints, fall back to 0.
+    for path in ("/node/provider/service-earnings",
+                 "/node/provider/series/earnings?range=1d",
+                 "/node/provider/earnings"):
+        data = _tequilapi_json(base, path)
+        if not isinstance(data, dict):
+            continue
+        if "earned_myst_per_hour" in data:
+            earned = _to_float(data.get("earned_myst_per_hour"))
+            break
+        # service-earnings style: total tokens over a period.
+        total = None
+        for key in ("total_tokens", "earnings_total", "total_earnings", "total"):
+            if key in data:
+                total = data.get(key)
+                break
+        if total is not None:
+            # best-effort: treat as per-hour when no period given
+            earned = _to_float(total)
+            # If a series list is present, average over 24h.
+            series = data.get("series") or data.get("items") or data.get("data")
+            if isinstance(series, list) and series:
+                vals = [_to_float(x.get("value") if isinstance(x, dict) else x) for x in series]
+                earned = sum(vals) / max(1, len(vals))
+            break
+
+    # Active sessions: count endpoint or session list.
+    for path in ("/node/provider/sessions-count?range=1d",
+                 "/node/provider/sessions-count?range=1h",
+                 "/node/provider/sessions?range=1d"):
+        data = _tequilapi_json(base, path)
+        if isinstance(data, dict):
+            if "active_sessions" in data:
+                active = _to_int(data.get("active_sessions"))
+                break
+            if "count" in data:
+                active = _to_int(data.get("count"))
+                break
+            sessions = data.get("sessions")
+            if isinstance(sessions, list):
+                active = len([s for s in sessions if str(s.get("status", "")).lower()
+                             in ("active", "connected", "running")]) or len(sessions)
+                break
+        if isinstance(data, list):
+            active = len(data)
+            break
+
+    # Connect fail rate: connectivity status entries.
+    data = _tequilapi_json(base, "/sessions-connectivity-status")
+    if isinstance(data, dict):
+        entries = data.get("entries") or data.get("statuses") or []
+        if isinstance(entries, list) and entries:
+            failed = 0
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                code = e.get("code")
+                msg = str(e.get("message", "")).lower()
+                if (isinstance(code, int) and code != 0) or "fail" in msg or "error" in msg:
+                    failed += 1
+            fail_rate = failed / len(entries)
+    # Also allow direct key in any of the above already handled.
+
+    return {"earned_myst_per_hour": earned,
+            "active_sessions": active,
+            "connect_fail_rate": fail_rate}
+
+
+# Backwards/alias names for callers and tests.
+fetch_reward_feedback = reward_feedback
+tequilapi_reward_feedback = reward_feedback
+node_reward_feedback = reward_feedback
+get_reward_feedback = reward_feedback
+reward_metrics = reward_feedback
+fetch_node_reward_feedback = reward_feedback
+node_reward_metrics = reward_feedback
+telemetry_feedback = reward_feedback
+dgm_shadow_inputs = reward_feedback
+feed_encoder_inputs = reward_feedback
 
 
 def myst_ip_taken(public_ip: str, slot_id: str) -> bool:

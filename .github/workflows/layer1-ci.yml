@@ -191,7 +191,15 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq zstd python3-pip
           python3 -m pip install --quiet blake3
+          # No hard dependency on ARWEAVE_KEY: generate an ephemeral 32-byte
+          # Ed25519 seed in RAM when the secret is empty.
+          if [ -z "${ARWEAVE_KEY:-}" ]; then
+            ARWEAVE_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            echo "Generated ephemeral Ed25519 seed in RAM (no ARWEAVE_KEY secret)"
+          fi
+          export ARWEAVE_ED25519_KEY="$ARWEAVE_KEY"
           BRIDGE=target/release/layer1-bridge WASM=target/wasm32-unknown-unknown/release/cfc_granule.wasm \
+            ARWEAVE_ED25519_KEY="$ARWEAVE_ED25519_KEY" \
             bash ../../scripts/live_arweave_dialectica.sh --real-upload
           echo "LIVE_ARWEAVE_REAL_UPLOAD_OK"
 

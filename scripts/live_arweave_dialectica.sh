@@ -43,9 +43,15 @@ PY
 )
 echo "GRANULE_ID=$DIGEST"
 
-# 3) Generate an ephemeral Ed25519 seed (32 bytes) for ArDrive Turbo (solana endpoint).
-SEED_HEX=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-export ARWEAVE_ED25519_KEY="$SEED_HEX"
+# 3) Ed25519 seed (32 bytes) for ArDrive Turbo (solana endpoint).
+# Reuse ARWEAVE_ED25519_KEY when provided (e.g. from ARWEAVE_KEY secret);
+# otherwise generate a one-time seed in RAM.
+if [ -n "${ARWEAVE_ED25519_KEY:-}" ]; then
+  SEED_HEX="$ARWEAVE_ED25519_KEY"
+else
+  SEED_HEX=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+  export ARWEAVE_ED25519_KEY="$SEED_HEX"
+fi
 export ARWEAVE_UPLOAD_URL_SOLANA="${ARWEAVE_UPLOAD_URL_SOLANA:-https://upload.ardrive.io/v1/tx/solana}"
 
 if [ "$REAL_UPLOAD" = "1" ]; then
