@@ -59,6 +59,8 @@ jobs:
           PY
       - name: Structural SDL checks
         run: python3 tests/test_multistream_sdl.py -v
+      - name: Tactical mutation tests
+        run: python3 -m unittest tests.test_tactical_mutations -v
       - name: Install akt (official Akash CLI, linux amd64)
         env:
           AKT_TAG: v1.1.3
