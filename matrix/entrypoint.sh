@@ -202,6 +202,14 @@ layer1_download() {
   else
     rm -f "$_tgz"
     log "WARNING: layer1 release download failed (curl rc=$_rc): $LAYER1_BUNDLE_URL"
+    # Fallback: use the layer1-bin baked into the image (public, token-free).
+    if [ -x /opt/layer1/layer1-bridge ] && [ ! -x "$_dir/layer1-bridge" ]; then
+      cp /opt/layer1/layer1-bridge "$_dir/layer1-bridge" 2>/dev/null || true
+      cp /opt/layer1/cfc_granule.wasm "$_dir/cfc_granule.wasm" 2>/dev/null || true
+      cp /opt/layer1/cfc_granule.cwasm "$_dir/cfc_granule.cwasm" 2>/dev/null || true
+      chmod +x "$_dir/layer1-bridge" 2>/dev/null || true
+      log "layer1 artifacts copied from /opt/layer1 (baked-in fallback)"
+    fi
   fi
 }
 
