@@ -136,6 +136,8 @@ def main() -> int:
 
     first = tick(GOOD)
     check(first.get("mode") == "SILENCE", "healthy metrics give SILENCE", first.get("mode"))
+    check("active_flavor" in first, "swarm-tick reports active_flavor", first.get("active_flavor"))
+    check("shadow_penalty" in first, "swarm-tick reports shadow_penalty", first.get("shadow_penalty"))
     g1 = first.get("granule") or {}
     check(os.path.isfile(state_file), "swarm-tick wrote cfc_state.bin", state_file)
     check(g1.get("restored") is False, "first tick starts a fresh granule", g1.get("restored"))
@@ -223,6 +225,7 @@ def main() -> int:
           "mitosis copied the granule memory to the child")
     check("keystore" in ((mito or {}).get("excluded") or []),
           "the payment identity / keystore never crosses mitosis")
+    check("phi_i" in (mito or {}), "mitosis reports phi_i", (mito or {}).get("phi_i"))
 
     # ----- force-mutate: gen -> gen+1, Pi rotation, old gen closed -----
     mut_dir = os.path.join(workdir, "mutate")

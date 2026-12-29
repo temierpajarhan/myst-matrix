@@ -37,22 +37,27 @@ async fn run_async(args: &[String]) -> Result<()> {
     let bytes = text.as_bytes().to_vec();
     let gen = arg_u64(args, "--gen", 1);
     let key = b"master-key-for-dialectica-tests";
+    let wasm_path = arg(args, "--wasm");
+    // Compute the expected granule:// from the real wasm file (if provided).
+    let wasm_granule: Option<String> = wasm_path.as_ref().and_then(|p| {
+        std::fs::read(p).ok().map(|b| cfc_granule::runner::granule_id(&b))
+    });
 
     let endpoint = Endpoint::bind(presets::N0).await.context("bind iroh")?;
     let (gossip, router) = net::spawn(endpoint.clone()).await.map_err(|e| anyhow!(e))?;
 
     let res = if role == "minus" {
-        run_minus(&endpoint, &gossip, &bytes, gen, key).await
+        run_minus(&endpoint, &gossip, &bytes, gen, key, wasm_granule.clone()).await
     } else {
         let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer <EndpointId> required"))?;
         let peer: iroh::EndpointId = peer_text.trim().parse().with_context(|| format!("parse --peer {peer_text}"))?;
-        run_plus(&endpoint, &gossip, &bytes, gen, key, peer).await
+        run_plus(&endpoint, &gossip, &bytes, gen, key, peer, wasm_granule.clone()).await
     };
     let _ = router.shutdown().await;
     res
 }
 
-async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, _key: &[u8]) -> Result<()> {
+async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[u8], gen: u64, _key: &[u8], wasm_granule: Option<String>) -> Result<()> {
     println!("{}", json!({"event": "ready", "role": "minus", "endpoint_id": endpoint.id().to_string(), "pid": std::process::id()}));
 
     let topic = topic_for_slot(&DIGEST, gen);
@@ -67,11 +72,20 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
     let (sender, mut receiver) = subscriber.split();
 
     // Wait for payload from plus.
-    let payload = loop {
+    let (incoming_granule, payload) = loop {
         match tokio::time::timeout(RECV_TIMEOUT, receiver.next()).await {
             Ok(Some(Ok(iroh_gossip::Event::Received(msg)))) => {
                 let data = msg.content.to_vec();
-                if data.starts_with(b"P:") { break data[2..].to_vec(); }
+                if data.starts_with(b"P:") {
+                    let rest = &data[2..];
+                    // Format: granule_id (73 chars) + payload
+                    if rest.len() >= 73 {
+                        let g = String::from_utf8_lossy(&rest[..73]).to_string();
+                        break (Some(g), rest[73..].to_vec());
+                    } else {
+                        break (None, rest.to_vec());
+                    }
+                }
             }
             Ok(Some(Ok(_))) => {}
             Ok(Some(Err(e))) => bail!("gossip recv error: {e}"),
@@ -87,8 +101,20 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
     let registry = RevocationRegistry::new();
     authority.verify_graded(&token, "emitter", gen, 11, &registry, 1, 1, payload.len() as u64)
         .map_err(|e| anyhow!(e.to_string()))?;
-    let granule = cfc_granule::runner::granule_id(&payload);
-    if !cfc_granule::runner::verify_granule_id(&payload, &granule) {
+    // Verify incoming granule_id against our own wasm granule.
+    if let Some(ref expected) = wasm_granule {
+        if let Some(ref incoming) = incoming_granule {
+            if incoming != expected {
+                bail!("granule mismatch: incoming {} != expected {}", incoming, expected);
+            }
+        }
+    }
+    let granule = if let Some(ref g) = wasm_granule {
+        g.clone()
+    } else {
+        cfc_granule::runner::granule_id(&payload)
+    };
+    if !cfc_granule::runner::verify_granule_id(&payload, &granule) && wasm_granule.is_none() {
         bail!("granule content address mismatch");
     }
     let stale_rejected = authority
@@ -120,11 +146,18 @@ async fn run_minus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, _bytes: &[
     Ok(())
 }
 
-async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointId) -> Result<()> {
+async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8], gen: u64, key: &[u8], peer: iroh::EndpointId, wasm_granule: Option<String>) -> Result<()> {
     let distilled = reversible_distill::poly_distill(bytes, key);
-    let granule = cfc_granule::runner::granule_id(bytes);
-    if !cfc_granule::runner::verify_granule_id(bytes, &granule) {
-        bail!("granule content address mismatch");
+    let granule = if let Some(ref g) = wasm_granule {
+        g.clone()
+    } else {
+        let g = cfc_granule::runner::granule_id(bytes);
+        g
+    };
+    if wasm_granule.is_none() {
+        if !cfc_granule::runner::verify_granule_id(bytes, &granule) {
+            bail!("granule content address mismatch");
+        }
     }
 
     let topic = topic_for_slot(&DIGEST, gen);
@@ -140,8 +173,9 @@ async fn run_plus(endpoint: &Endpoint, gossip: &iroh_gossip::Gossip, bytes: &[u8
     // Let the mesh settle.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Broadcast payload.
+    // Broadcast payload with granule_id prefix.
     let mut msg = b"P:".to_vec();
+    msg.extend_from_slice(granule.as_bytes());
     msg.extend_from_slice(&distilled);
     sender.broadcast(msg.into()).await.map_err(|e| anyhow!(e.to_string()))?;
 

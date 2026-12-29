@@ -22,9 +22,9 @@ COPY bundle.py probe.py storage.py nodecfg.py gemini_advisor.py /opt/matrix/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /opt/matrix/*.py
 
-COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /layer1-bridge /opt/layer1/layer1-bridge
-COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.wasm /opt/layer1/cfc_granule.wasm
-COPY --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.cwasm /opt/layer1/cfc_granule.cwasm
+COPY --platform=linux/amd64 --from=ghcr.io/temierpajarhan/layer1-bin:latest /layer1-bridge /opt/layer1/layer1-bridge
+COPY --platform=linux/amd64 --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.wasm /opt/layer1/cfc_granule.wasm
+COPY --platform=linux/amd64 --from=ghcr.io/temierpajarhan/layer1-bin:latest /cfc_granule.cwasm /opt/layer1/cfc_granule.cwasm
 RUN chmod +x /opt/layer1/layer1-bridge 2>/dev/null || true
 
 ENV TMPFS_DIR=/var/lib/mysterium-node

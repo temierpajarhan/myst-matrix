@@ -341,6 +341,9 @@ pub fn mitosis(parent: &str, child: &str, dir: &str, now: u64) -> Result<Value> 
         "mitosis-state",
         format!("{parent}:{child}:{now}:{}", parent_record.pcd_digest).as_bytes(),
     );
+    // AsynchMitosis: phi_i = hash(NODE_ID) mod tau (different per child slot).
+    let tau = 10.0f32;
+    let phi_i = cfc_granule::flow_lenia::asynch_phi(child, tau);
     let best = best_branch(dir, &parent_record);
 
     let mut record = Lineage::fresh(child, 1, &child_digest);
@@ -389,6 +392,8 @@ pub fn mitosis(parent: &str, child: &str, dir: &str, now: u64) -> Result<Value> 
         "parent_gen": parent_record.gen,
         "parent_pcd_digest": parent_record.pcd_digest,
         "child_pcd_digest": child_digest,
+        "phi_i": phi_i,
+        "strategy": [0.0f32, 0.0f32, 0.5f32, 0.0f32],
         "state_file": child_state.display().to_string(),
         "state_bytes": memory.len(),
         "parent_ticks": parent_record.ticks,

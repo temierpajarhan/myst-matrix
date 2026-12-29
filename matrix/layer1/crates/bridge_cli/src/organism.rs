@@ -15,7 +15,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use cfc_granule::runner::GranuleSession;
-use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, MiniFlowLenia};
+use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, FlavorOscillator, MiniFlowLenia};
+use qfhr_probe::ShadowMemory;
 use epoch_crypto::{blind_grant, state_pcd_digest, RevocationRegistry, SlotAuthority};
 use qfhr_probe::{ChiralCommutator, QFhrr4};
 use serde_json::{json, Value};
@@ -209,6 +210,8 @@ pub struct Organism {
     pub archive: DgmArchive,
     pub lenia: MiniFlowLenia,
     pub asal: AsalNovelty,
+    pub flavor_oscillator: FlavorOscillator,
+    pub shadow_memory: ShadowMemory,
     pub encoder: FeedEncoder,
     pub policy: SilencePolicy,
     /// Digest the node committed to at the end of the last tick.
@@ -236,6 +239,8 @@ impl Organism {
             policy: SilencePolicy::new(),
             committed,
             predicted,
+            flavor_oscillator: FlavorOscillator::new(),
+            shadow_memory: ShadowMemory::new(256),
         }
     }
 
@@ -286,6 +291,16 @@ impl Organism {
             prediction_error,
         );
 
+        // FlavorOscillator: select active flavor by rtt_jitter / has_net_admin.
+        let has_net_admin = metrics.quality() > 0 && metrics.values[1] > 0;
+        let rtt_jitter = metrics.values[3] as f32;
+        let active_flavor = self.flavor_oscillator.rotate(1.0, rtt_jitter, has_net_admin, true);
+        // ShadowMemory: check if current config is blocked (failed before).
+        let qf = QFhrr4::new(256);
+        let current_config = qf.from_seed(&format!("config:gen{}:quality{}", self.gen, metrics.quality()));
+        let shadow_blocked = self.shadow_memory.blocks(&current_config, 0.5);
+        let shadow_penalty = self.shadow_memory.resonance(&current_config);
+
         // 4. Triple valve.
         let anomaly = feed_mismatch || decision == Decision::Handoff || metrics.quality() == 0;
         let casimir = claim.gen == self.gen
@@ -325,12 +340,21 @@ impl Organism {
             "chiral_bytes": message.len(),
             "envelope_bytes": wire_len(&message, &token),
             "committed": hex(&self.committed),
+            "active_flavor": active_flavor,
+            "shadow_penalty": round3(shadow_penalty),
         });
 
         if !gate.opened() {
+            // ShadowMemory: record failed config for future blocking.
+            if anomaly {
+                self.shadow_memory.bundle_fail(&current_config);
+            }
             self.predicted = observed;
             let mode = if anomaly { "INHIBITED" } else { "SILENCE" };
             out["mode"] = json!(mode);
+            out["active_flavor"] = json!(active_flavor);
+            out["shadow_penalty"] = json!(round3(shadow_penalty));
+            out["shadow_blocked"] = json!(shadow_blocked);
             return Ok(out);
         }
 

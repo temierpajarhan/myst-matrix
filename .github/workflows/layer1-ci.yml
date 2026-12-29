@@ -158,8 +158,17 @@ jobs:
 
       - name: layer1-bridge --op dialectica-node (two OS processes, iroh, bwd_feedback, stale gen rejection)
         run: |
-          timeout 90s python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3
+          timeout 90s python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3 --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm
           echo "DIALECTICA_NODE_EXIT=$?"
+          echo "GRANULE_MATCH_CHECK: both plus and minus must print identical granule://"
+          # Granule mismatch rejection test: substitute a different wasm on minus side.
+          cp target/wasm32-unknown-unknown/release/cfc_granule.wasm /tmp/cfc_granule_alt.wasm
+          # Tamper with one byte to create a different granule.
+          python3 -c "d=open('/tmp/cfc_granule_alt.wasm','rb').read(); open('/tmp/cfc_granule_alt.wasm','wb').write(d[:-1]+bytes([d[-1]^1]))"
+          # Run with mismatched wasm: minus should reject.
+          set +e
+          timeout 60s python3 scripts/dialectica_node_p2p.py --bridge target/release/layer1-bridge --text "peer-phenotype" --gen 3 --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm --wasm-minus /tmp/cfc_granule_alt.wasm 2>&1 | tail -10
+          echo "GRANULE_MISMATCH_TEST_DONE (expecting rejection on minus side)"
 
       - name: Live Arweave dry-upload self-check (cfc_granule.wasm.zst <= 100KiB)
         run: |

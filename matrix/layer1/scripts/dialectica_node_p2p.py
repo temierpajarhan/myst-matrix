@@ -64,11 +64,18 @@ def main():
     parser.add_argument("--bridge", default="target/release/layer1-bridge")
     parser.add_argument("--text", default="peer-phenotype")
     parser.add_argument("--gen", type=int, default=3)
+    parser.add_argument("--wasm", default=None)
+    parser.add_argument("--wasm-minus", default=None)
+    parser.add_argument("--wasm-plus", default=None)
     args = parser.parse_args()
     bridge = __import__("os").path.abspath(args.bridge)
 
-    minus = Node("minus", [bridge, "--op", "dialectica-node", "--role", "minus",
-                           "--text", args.text, "--gen", str(args.gen)])
+    minus_wasm = args.wasm_minus or args.wasm
+    minus_cmd = [bridge, "--op", "dialectica-node", "--role", "minus",
+                 "--text", args.text, "--gen", str(args.gen)]
+    if minus_wasm:
+        minus_cmd += ["--wasm", minus_wasm]
+    minus = Node("minus", minus_cmd)
     try:
         ready = minus.next_event(60)
         assert ready.get("event") == "ready" and ready.get("role") == "minus"
@@ -77,9 +84,13 @@ def main():
 
         import time as _t
         _t.sleep(2)
-        plus = Node("plus", [bridge, "--op", "dialectica-node", "--role", "plus",
-                             "--text", args.text, "--gen", str(args.gen),
-                             "--peer", endpoint_id])
+        plus_wasm = args.wasm_plus or args.wasm
+        plus_cmd = [bridge, "--op", "dialectica-node", "--role", "plus",
+                    "--text", args.text, "--gen", str(args.gen),
+                    "--peer", endpoint_id]
+        if plus_wasm:
+            plus_cmd += ["--wasm", plus_wasm]
+        plus = Node("plus", plus_cmd)
         plus.wait_exit(45)
         minus.wait_exit(45)
 
@@ -116,6 +127,13 @@ def main():
                 failures.append("minus did not reject stale gen")
             if minus_result.get("feedback_bytes", 0) <= 0:
                 failures.append("minus sent no feedback")
+        # Check identical granule_id from wasm.
+        if plus_result and minus_result:
+            if plus_result.get("granule_id") != minus_result.get("granule_id"):
+                failures.append("granule_id mismatch: plus=%s minus=%s" % (
+                    plus_result.get("granule_id"), minus_result.get("granule_id")))
+            else:
+                print("GRANULE_MATCH: %s" % plus_result.get("granule_id"), flush=True)
 
         # Stale-gen rejection: re-run minus? Already checked internally.
         if failures:
