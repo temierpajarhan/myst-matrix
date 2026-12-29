@@ -1,0 +1,177 @@
+{
+  "address": "0xDA2264cb02D72bC1b40DC761f5EAd72BA6F095D5",
+  "checkedAt": "2026-12-27T15:40:09.164Z",
+  "native": [
+    {
+      "name": "Ethereum",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Arbitrum",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Optimism",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Base",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Polygon",
+      "symbol": "POL",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "BSC",
+      "symbol": "BNB",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Avalanche",
+      "symbol": "AVAX",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Gnosis",
+      "symbol": "xDAI",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Linea",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Scroll",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "zkSync",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Celo",
+      "symbol": "CELO",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Mantle",
+      "symbol": "MNT",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "opBNB",
+      "symbol": "BNB",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Fuse",
+      "symbol": "FUSE",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "XDC",
+      "symbol": "XDC",
+      "balance": null,
+      "nonzero": false,
+      "ok": false,
+      "error": "server response 500 Internal Server Error (request={  }, response={  }, error=null, info={ \"requestUrl\": \"https://erpc.x"
+    },
+    {
+      "name": "World Chain",
+      "symbol": "ETH",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "name": "Vana",
+      "symbol": "VANA",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    }
+  ],
+  "tokens": [
+    {
+      "network": "Celo",
+      "symbol": "G$",
+      "address": "0x62B8B11039FcfE5aB0C56E502b1C372A3d2a9c7A",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "network": "Fuse",
+      "symbol": "G$",
+      "address": "0x495d133B938596C9984d462F007B676bDc57eCEC",
+      "balance": null,
+      "nonzero": false,
+      "ok": false,
+      "error": "missing revert data (action=\"call\", data=null, reason=null, transaction={ \"data\": \"0x313ce567\", \"to\": \"0x495d133B938596C"
+    },
+    {
+      "network": "XDC",
+      "symbol": "G$",
+      "address": "0xEC2136843a983885AebF2feB3931F73A8eBEe50c",
+      "balance": null,
+      "nonzero": false,
+      "ok": false,
+      "error": "server response 500 Internal Server Error (request={  }, response={  }, error=null, info={ \"requestUrl\": \"https://erpc.x"
+    },
+    {
+      "network": "Ethereum",
+      "symbol": "G$",
+      "address": "0x67C5870b4A41D4Ebef24d2456547A03F1f3e094B",
+      "balance": "0.0",
+      "nonzero": false,
+      "ok": true
+    },
+    {
+      "network": "Polygon",
+      "symbol": "MYST",
+      "address": "0x1379E8886A944d2D9d440b3d88DF536Aea08d9F3",
+      "balance": "0.137150321676478646",
+      "nonzero": true,
+      "ok": true
+    }
+  ]
+}

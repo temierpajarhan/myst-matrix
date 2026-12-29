@@ -1,0 +1,21 @@
+pipeline_name: "OmniDust_Convergence_V1"
+mode: "CONTINUOUS_PARALLEL_DAEMON"
+tick_interval_sec: 900 # Проверка каждые 15 минут + event-триггеры низкого газа
+
+target_settlement:
+  chain: "base" # Целевая сеть ("base", "arbitrum", "solana", "bitcoin")
+  asset: "USDC" # Единый итоговый актив ("USDC", "ETH", "SOL", "BTC")
+  destination_address: "0xYOUR_SINGLE_FINAL_ADDRESS"
+
+economics:
+  min_net_profit_usd: 0.05       # Не запускать локальное сжатие, если чистый профит <= $0.05
+  min_gas_reserve_ratio: 1.25    # Запас газа на случай колебаний
+  bridge_batch_threshold_usd: 15.0 # Порог накопления в сети перед кроссчейн-мостом
+  max_bridge_fee_percent: 2.5    # Макс. допустимая потеря на мост/своп (%)
+  btc_max_fee_sat_vb: 2.0        # Порог мемпула для консолидации Bitcoin L1
+
+security:
+  require_tx_simulation: true    # Обязательный dry-run перед подписью
+  block_unverified_approvals: true
+  eip7702_clear_delegation_after_sweep: true
+  allowed_routers: ["lifi", "socket", "rango", "thorchain", "chainflip", "skip_go", "cowswap", "1inch"]

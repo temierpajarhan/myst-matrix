@@ -1,0 +1,18 @@
+{
+  "name": "b4721f4c-1bea-4fee-9b8b-9b3a7c56460a",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build:omnidust": "cd omnidust && npx tsc",
+    "run:omnidust": "cd omnidust && npx tsx src/index.ts",
+    "daemon:omnidust": "cd omnidust && npx tsx src/index.ts --daemon"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "ethers": "^6.18.0"
+  }
+}
