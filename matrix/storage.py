@@ -620,8 +620,13 @@ def _encode_tags(tags) -> bytes:
 def _signing_message(sig_type: int, owner: bytes, tags_bytes: bytes, data: bytes) -> bytes:
     if sig_type not in _SIG_NAMES:
         raise ValueError(f"unsupported ANS-104 signature type {sig_type}")
-    return _deep_hash([b"dataitem", b"1", _SIG_NAMES[sig_type].encode("ascii"),
-                       owner, b"", b"", tags_bytes, data])
+    raw = _deep_hash([b"dataitem", b"1", _SIG_NAMES[sig_type].encode("ascii"),
+                      owner, b"", b"", tags_bytes, data])
+    # Turbo/Solana (sig type 4) signs the hex encoding of the deep hash, not
+    # the raw bytes. See @ardrive/turbo-upload: type 4 signs hex.
+    if sig_type == 4:
+        return raw.hex().encode("ascii")
+    return raw
 
 
 def _pack_item(sig_type: int, signature: bytes, owner: bytes, tags_bytes: bytes,

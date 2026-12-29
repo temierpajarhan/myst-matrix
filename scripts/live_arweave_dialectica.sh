@@ -73,11 +73,27 @@ PY
   # 5) Download by tx id and verify granule://<blake3> survives round trip.
   DL="$TMPDIR/downloaded.wasm.zst"
   python3 - "$TX_ID" "$DL" <<'PY'
-import sys
-sys.path.insert(0, os.environ.get("MATRIX_DIR", "matrix"))
-import storage
-storage.download("arweave://" + sys.argv[1], sys.argv[2])
-print("downloaded", sys.argv[2])
+import sys, time, urllib.request, urllib.error
+
+tx = sys.argv[1]
+path = sys.argv[2]
+gateways = ["https://arweave.net", "https://ar-io.net"]
+for attempt in range(12):
+    for gw in gateways:
+        try:
+            with urllib.request.urlopen(f"{gw}/{tx}", timeout=30) as resp, open(path, "wb") as out:
+                import shutil
+                shutil.copyfileobj(resp, out, 64 * 1024)
+            print("downloaded", path, "from", gw, "attempt", attempt + 1)
+            raise SystemExit(0)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise RuntimeError(f"Arweave GET failed: HTTP {exc.code}")
+        except Exception as exc:
+            print("download retry", gw, exc, file=sys.stderr)
+    time.sleep(5)
+raise SystemExit("failed to download tx after 60s")
 PY
   # Decompress and re-hash.
   DEC="$TMPDIR/roundtrip.wasm"
