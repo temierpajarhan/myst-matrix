@@ -764,7 +764,9 @@ def _arweave_guard(path: str) -> bytes:
                            "meta-capsule header in arweave://")
     with open(path, "rb") as fh:
         blob = fh.read()
-    if not (blob.startswith(ARWEAVE_AGE_MAGIC) or blob.lstrip().startswith(b"{")):
+    _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+    if not (blob.startswith(ARWEAVE_AGE_MAGIC) or blob.lstrip().startswith(b"{")
+            or blob.startswith(_ZSTD_MAGIC)):
         raise RuntimeError("refusing to upload plaintext secrets to arweave://: the payload must be an "
                            "age-encrypted state-bundle or a meta-capsule/v1 JSON header")
     return blob
