@@ -79,6 +79,7 @@ pub struct RewardState {
     pub earned_myst_per_hour: f32,
     pub active_sessions: u32,
     pub connect_fail_rate: f32,
+    pub quota_pressure: f32,
     pub has_data: bool,
 }
 
@@ -100,6 +101,7 @@ impl RewardState {
                 .get("connect_fail_rate")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32,
+            quota_pressure: json_f32(value, "quota_pressure", 0.0),
             has_data,
         }
     }
@@ -122,7 +124,15 @@ fn json_f32(value: &Value, key: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
-fn parse_supply_demand(text: &str) -> (SupplyW, DemandF, RewardState) {
+/// Granular `ShadowMemory` key: (ASN + region + transport protocol).
+#[derive(Debug, Clone, Default)]
+pub struct PathKey {
+    pub asn: String,
+    pub region: String,
+    pub protocol: String,
+}
+
+fn parse_supply_demand(text: &str) -> (SupplyW, DemandF, RewardState, PathKey) {
     let value: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
     let demand_default = DemandF::default();
     let bad_subnets = value
@@ -157,7 +167,24 @@ fn parse_supply_demand(text: &str) -> (SupplyW, DemandF, RewardState) {
         ocean_compute: json_f32(&value, "demand_ocean", demand_default.ocean_compute),
         iroh_relay: json_f32(&value, "demand_iroh_relay", demand_default.iroh_relay),
     };
-    (supply, demand, RewardState::from_value(&value))
+    let path = PathKey {
+        asn: value
+            .get("asn")
+            .and_then(Value::as_str)
+            .unwrap_or("AS0")
+            .to_string(),
+        region: value
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        protocol: value
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("udp")
+            .to_string(),
+    };
+    (supply, demand, RewardState::from_value(&value), path)
 }
 
 fn json_u32(value: &Value) -> Option<u32> {
@@ -309,6 +336,7 @@ pub struct Organism {
     pub supply: SupplyW,
     pub demand: DemandF,
     pub reward: RewardState,
+    pub path: PathKey,
     pub chosen: Option<qfhr_probe::ResonanceDecision>,
 }
 
@@ -336,6 +364,7 @@ impl Organism {
             supply: SupplyW::default(),
             demand: DemandF::default(),
             reward: RewardState::default(),
+            path: PathKey::default(),
             chosen: None,
         }
     }
@@ -420,8 +449,13 @@ impl Organism {
         let mut reward_shadow_failed = false;
         if reward.has_data && !reward_ok {
             self.shadow_memory.bundle_fail(&current_config);
+            self.shadow_memory.bundle_fail_path(
+                &self.path.asn, &self.path.region, &self.path.protocol);
             reward_shadow_failed = true;
         }
+        let granular_blocked = self.shadow_memory.blocks_path(
+            &self.path.asn, &self.path.region, &self.path.protocol, 0.5);
+        let failover_services = qfhr_probe::transport_failover(&self.path.protocol, &[]);
         self.chosen = Some(chosen.clone());
 
         // 4. Triple valve.
@@ -465,6 +499,14 @@ impl Organism {
             "committed": hex(&self.committed),
             "active_flavor": active_flavor,
             "shadow_penalty": round3(shadow_penalty),
+            "quota_pressure": reward.quota_pressure,
+            "shadow_granular": {
+                "asn": self.path.asn,
+                "region": self.path.region,
+                "protocol": self.path.protocol,
+                "blocked": granular_blocked,
+                "transport_failover": failover_services,
+            },
             "myst_services": chosen.myst_services,
             "resonance": {
                 "commute_128_b64": base64_encode(&chosen.commute_128),
@@ -500,6 +542,8 @@ impl Organism {
             // ShadowMemory: record failed config for future blocking.
             if anomaly {
                 self.shadow_memory.bundle_fail(&current_config);
+                self.shadow_memory.bundle_fail_path(
+                    &self.path.asn, &self.path.region, &self.path.protocol);
             }
             self.predicted = observed;
             let mode = if anomaly { "INHIBITED" } else { "SILENCE" };
@@ -764,10 +808,11 @@ pub fn swarm_tick(
         }
     }
     let mut organism = Organism::new(node_id);
-    let (supply, demand, reward) = parse_supply_demand(input);
+    let (supply, demand, reward, path) = parse_supply_demand(input);
     organism.supply = supply;
     organism.demand = demand;
     organism.reward = reward;
+    organism.path = path;
     if let Some(record) = &lineage {
         organism.gen = record.gen.max(1);
         if let Some(digest) = hex32(&record.pcd_digest) {

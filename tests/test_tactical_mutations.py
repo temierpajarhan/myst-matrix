@@ -219,6 +219,58 @@ class TestMystServicesProfile(unittest.TestCase):
         self.assertIn("scraping data_transfer monitoring", src)
         self.assertIn("--payment.price-gib", src)
         self.assertIn("--payment.price-hour", src)
+        # Block 2: MTU 1280 behind split_socket, Hermes/DNS flags, settle guard.
+        self.assertIn("--wireguard.mtu", src)
+        self.assertIn("MYST_WIREGUARD_MTU:-1280", src)
+        self.assertIn("--payments.hermes.promise.threshold", src)
+        self.assertIn("--dns-resolution-headstart", src)
+        self.assertIn("PRE_HANDOFF_SETTLE_GUARD", src)
+        self.assertIn("/transactor/settle/history", src)
+        self.assertIn("--payment.price-gib", src)
+        # Block 2: new protocol discovery + UDP-degradation failover.
+        self.assertIn("quic_scraping", src)
+        self.assertIn("vless", src)
+        self.assertIn("openvpn", src)
+        # Block 2: Oracle anti-idle keepalive while active_sessions == 0.
+        self.assertIn("idle_keepalive_task", src)
+        self.assertIn("idle keepalive: Layer 1 useful task", src)
+
+    def test_wireguard_mtu_selection(self):
+        self.assertEqual(orchestrator.myst_wireguard_mtu("full_cone", False), "")
+        self.assertEqual(orchestrator.myst_wireguard_mtu("symmetric", True), "1280")
+        self.assertEqual(orchestrator.myst_wireguard_mtu("full_cone", True), "1280")
+
+    def test_extra_flags_only_when_supported(self):
+        help_text = "--payments.hermes.promise.threshold float\n--dns-resolution-headstart duration"
+        flags = orchestrator.myst_extra_cli_args(help_text, {})
+        self.assertIn("--payments.hermes.promise.threshold=0.1", flags)
+        self.assertIn("--dns-resolution-headstart=1500ms", flags)
+        self.assertEqual(orchestrator.myst_extra_cli_args("", {}), [])
+
+    def test_granular_shadow_memory_source(self):
+        with open(os.path.join(ROOT, "matrix", "layer1", "crates", "qfhr_probe",
+                               "src", "lib.rs"), encoding="utf-8") as fh:
+            probe_src = fh.read()
+        self.assertIn("bundle_fail_path", probe_src)
+        self.assertIn("asn={}:region={}:protocol={}", probe_src)
+        self.assertIn("transport_failover", probe_src)
+        with open(os.path.join(ROOT, "matrix", "layer1", "crates", "bridge_cli",
+                               "src", "organism.rs"), encoding="utf-8") as fh:
+            org_src = fh.read()
+        self.assertIn("bundle_fail_path", org_src)
+        self.assertIn("shadow_granular", org_src)
+        self.assertIn("quota_pressure", org_src)
+
+    def test_series_keys_derived_from_one_seed(self):
+        seed = "series-root-seed"
+        keys = {orchestrator.derive_ocean_key(seed, f"node-{i:02d}") for i in range(2, 5)}
+        self.assertEqual(len(keys), 3)
+        self.assertTrue(all(k.startswith("0x") and len(k) == 66 for k in keys))
+        self.assertEqual(orchestrator.derive_ocean_key(seed, "node-02"),
+                         orchestrator.derive_ocean_key(seed, "node-02"))
+        arweave = {orchestrator.derive_arweave_key(seed, f"node-{i:02d}") for i in range(2, 5)}
+        self.assertEqual(len(arweave), 3)
+        self.assertTrue(all(len(k) == 64 for k in arweave))
 
 
 class TestSplitSocketRules(unittest.TestCase):
@@ -243,6 +295,10 @@ class TestSplitSocketRules(unittest.TestCase):
                       "net.core.default_qdisc=fq", "modprobe tcp_bbr",
                       "net.ipv4.tcp_congestion_control=bbr"):
             self.assertIn(token, src)
+        # Pluggable control bus fallback over TLS/WebSocket :443 / HTTP3.
+        self.assertIn("CONTROL_BUS_FALLBACK", text)
+        self.assertIn("wss://203.0.113.5:443/control", text)
+        self.assertIn("Pluggable Control Bus fallback", text)
 
 
 class TestOceanThreshold(unittest.TestCase):

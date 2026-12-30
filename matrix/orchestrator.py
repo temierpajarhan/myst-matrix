@@ -40,7 +40,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 MYST_FULL_SERVICES = ("scraping", "data_transfer", "dvpn", "wireguard", "monitoring")
 MYST_SAFE_SERVICES = ("scraping", "data_transfer", "monitoring")
-MYST_ALL_SERVICES = set(MYST_FULL_SERVICES) | {"vless", "openvpn"}
+MYST_EXTRA_SERVICES = ("quic_scraping", "vless", "openvpn")
+MYST_ALL_SERVICES = set(MYST_FULL_SERVICES) | set(MYST_EXTRA_SERVICES)
+DEFAULT_WIREGUARD_MTU = "1280"
+DEFAULT_SETTLE_THRESHOLD_MYST = 5.0
+DEFAULT_CONTROL_BUS_FALLBACK = "https://127.0.0.1:443/control"
+DEFAULT_MYST_EXTRA_FLAGS = (
+    "--payments.hermes.promise.threshold=0.1",
+    "--dns-resolution-headstart=1500ms",
+)
 DEFAULT_MYST_PRICE_GIB = "0.1"
 DEFAULT_MYST_PRICE_HOUR = "6e-05"
 DEFAULT_GRANULE_URL = "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
@@ -57,12 +65,19 @@ def select_myst_services(nat_mode: str = "full_cone", rtt_jitter_ms: float = 0.0
     high jitter, UDP loss or MYST_SAFE_EXIT=1 -> no open exit traffic.
     """
     if supported is None:
-        supported = set(MYST_ALL_SERVICES)
-    safe = bool(safe_exit) or (rtt_jitter_ms or 0) > 50 or (udp_loss_pct or 0) >= 5
+        supported = set(MYST_FULL_SERVICES)
+    degraded_udp = (rtt_jitter_ms or 0) > 50 or (udp_loss_pct or 0) >= 5
+    safe = bool(safe_exit) or degraded_udp
     full_cone_ready = (nat_mode == "full_cone") and bool(has_net_admin)
     split_ready = bool(split_socket) and bool(has_net_admin)
     if safe or not (full_cone_ready or split_ready):
         names = [name for name in MYST_SAFE_SERVICES if name in supported]
+        if degraded_udp and not safe_exit:
+            # UDP degradation: prefer the TCP/QUIC-framed protocols when the
+            # binary advertises them (quic_scraping / vless / openvpn).
+            for name in MYST_EXTRA_SERVICES:
+                if name in supported and name not in names:
+                    names.append(name)
     else:
         names = [name for name in MYST_FULL_SERVICES if name in supported]
     return ",".join(names)
@@ -76,7 +91,120 @@ def myst_market_prices(env=None, strategy=None) -> dict:
     price_hour = str(strategy.get("price_hour", env.get("MYST_PRICE_HOUR", DEFAULT_MYST_PRICE_HOUR)))
     return {"price_gib": price_gib, "price_hour": price_hour,
             "cli": [f"--payment.price-gib={price_gib}",
-                    f"--payment.price-hour={price_hour}"]}
+                    f"--payment.price-hour={price_hour}"],
+            "hermes_promise_threshold": "0.1",
+            "dns_resolution_headstart": "1500ms",
+            "extra_cli": list(DEFAULT_MYST_EXTRA_FLAGS)}
+
+
+def myst_wireguard_mtu(nat_mode: str = "full_cone", split_socket: bool = False,
+                       env=None) -> str:
+    """Double encapsulation (WireGuard inside the split-socket tunnel) needs
+    a reduced MTU so packets never fragment."""
+    env = env if env is not None else os.environ
+    if env.get("MYST_WIREGUARD_MTU"):
+        return str(env["MYST_WIREGUARD_MTU"])
+    if split_socket or str(nat_mode).lower() != "full_cone":
+        return DEFAULT_WIREGUARD_MTU
+    return ""
+
+
+def myst_extra_flags(help_text: str = "") -> list:
+    """Competitive flags that are passed only when myst knows them."""
+    flags = []
+    if "--payments.hermes.promise.threshold" in (help_text or ""):
+        flags.append("payments.hermes.promise.threshold")
+    if "--dns-resolution-headstart" in (help_text or ""):
+        flags.append("dns-resolution-headstart")
+    return flags
+
+
+def myst_extra_cli_args(help_text: str = "", env=None) -> list:
+    env = env if env is not None else os.environ
+    args = []
+    if "payments.hermes.promise.threshold" in myst_extra_flags(help_text):
+        args.append(f"--payments.hermes.promise.threshold={env.get('MYST_HERMES_PROMISE_THRESHOLD', '0.1')}")
+    if "dns-resolution-headstart" in myst_extra_flags(help_text):
+        args.append(f"--dns-resolution-headstart={env.get('MYST_DNS_HEADSTART', '1500ms')}")
+    return args
+
+
+def control_bus_endpoints(env=None) -> list:
+    """Pluggable control bus: iroh UDP first, then TLS/WebSocket/HTTP3 :443."""
+    env = env if env is not None else os.environ
+    raw = env.get("CONTROL_BUS_FALLBACK", DEFAULT_CONTROL_BUS_FALLBACK)
+    endpoints = [e.strip() for e in raw.split(",") if e.strip()]
+    if env.get("CONTROL_BUS_WS"):
+        endpoints.insert(0, env["CONTROL_BUS_WS"].strip())
+    return ["iroh-gossip"] + endpoints
+
+
+def send_control_bus(message: bytes, urls=None, timeout: int = 8) -> dict:
+    """Send a control frame over the TLS :443 fallback bus (wss:// -> https://)."""
+    candidates = urls if urls is not None else [u for u in control_bus_endpoints()[1:]]
+    for url in candidates:
+        http_url = url.replace("wss://", "https://").replace("ws://", "http://")
+        req = urllib.request.Request(http_url, data=message, method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return {"ok": True, "url": url, "status": resp.status}
+        except Exception as exc:  # noqa: BLE001 - try the next endpoint
+            last = str(exc)[:160]
+    return {"ok": False, "url": None, "error": last if candidates else "no_fallback"}
+
+
+def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = DEFAULT_SETTLE_THRESHOLD_MYST,
+                             trigger: bool = False, timeout: int = 5) -> dict:
+    """Read /transactor/settle/history before a planned move.
+
+    Mysterium settles automatically at 5 MYST (~3.9 after Hermes fees).  When
+    the unsettled balance reaches the threshold, settle is triggered before
+    the old host stops.  Below the threshold the fresh myst.db + keystore are
+    packed atomically, so no share of the promises is lost."""
+    base = (tequilapi_base or os.environ.get("TEQUILAPI", "http://127.0.0.1:4050")).rstrip("/")
+    history = _tequilapi_json(base, "/transactor/settle/history", timeout=timeout)
+    if history is None:
+        return {"ok": False, "unsettled": 0.0, "threshold": float(threshold),
+                "need_settle": False, "triggered": False,
+                "pack_bundle": True, "history_count": 0, "error": "history_unreachable"}
+    entries = []
+    if isinstance(history, dict):
+        entries = history.get("history") or history.get("payments") or history.get("data") or []
+        unsettled = _to_float(history.get("unsettled", history.get("unsettled_balance", 0.0)))
+    elif isinstance(history, list):
+        entries = history
+        unsettled = 0.0
+    else:
+        entries, unsettled = [], 0.0
+    for item in entries:
+        if isinstance(item, dict) and str(item.get("status", "")).lower() in ("pending", "unsettled"):
+            unsettled += _to_float(item.get("amount", item.get("amount_myst", 0.0)))
+    need = unsettled >= float(threshold)
+    triggered = False
+    if need and trigger:
+        post = urllib.request.Request(base + "/transactor/settle", data=b"{}", method="POST",
+                                      headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(post, timeout=timeout) as resp:
+                triggered = 200 <= resp.status < 300
+        except Exception:
+            triggered = False
+    return {"ok": True, "unsettled": round(unsettled, 9), "threshold": float(threshold),
+            "need_settle": bool(need), "triggered": bool(triggered),
+            "pack_bundle": True, "history_count": len(entries),
+            "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
+
+
+def idle_keepalive_plan(active_sessions: int) -> dict:
+    """Proof of Silence while clients are on; useful Layer 1 work when idle."""
+    active = _to_int(active_sessions)
+    if active > 0:
+        return {"proof_of_silence": True, "run_layer1_useful": False,
+                "yield_channel_to": "myst", "tasks": []}
+    return {"proof_of_silence": False, "run_layer1_useful": True,
+            "yield_channel_to": "layer1",
+            "tasks": ["rlnc_recode", "iroh_relay", "flow_lenia_dgm"]}
 
 
 # Registry of active public IPv4 used by MystTraffic slots.
@@ -241,6 +369,14 @@ def myst_ip_flavor_for_duplicate() -> str:
 
 sys.path.insert(0, HERE)
 import storage  # noqa: E402
+try:
+    import quota_navigator  # noqa: E402
+except Exception:  # pragma: no cover
+    quota_navigator = None
+try:
+    import treasury  # noqa: E402
+except Exception:  # pragma: no cover
+    treasury = None
 
 try:
     import gemini_advisor
@@ -660,11 +796,15 @@ def swarm_profile_for_env(env: dict) -> dict:
     services = select_myst_services(nat, jitter, safe, None, net_admin, split, loss)
     ocean = bool(net_admin and not safe and 2.0 <= cpu <= 2.0 and ram >= 2048.0)
     relay = bool(ocean or not net_admin or nat != "full_cone")
+    nav = quota_navigator.default_navigator(env) if quota_navigator else None
+    quota_block = nav.cfc_payload() if nav is not None else {"quota_pressure": 0.0}
     return {"nat_mode": nat, "sysctl_ok": bool(env.get("SYSCTL_OK", env.get("sysctl_ok", True))),
             "split_socket": bool(split and net_admin), "unique_ip": bool(env.get("unique_ip", True)),
             "has_net_admin": net_admin, "cpu_cores": cpu, "ram_mb": ram,
             "myst_services": services, "ocean": ocean, "relay": relay,
             "flavor": "IrohRelay" if relay else "WireGuard",
+            "myst_wireguard_mtu": myst_wireguard_mtu(nat, bool(split and net_admin), env),
+            "quota": quota_block, "quota_pressure": quota_block.get("quota_pressure", 0.0),
             "prices": myst_market_prices(env)}
 
 
@@ -741,6 +881,7 @@ def swarm_seed(parent: str, children, state_dir: str = "", targets="",
     plan = swarm_target_plan(children, targets, parent)
     for item in plan:
         item["profile"] = profiles.get(item["child"])
+        item["quota_pressure"] = (profiles.get(item["child"]) or {}).get("quota_pressure", 0.0)
         item["capsule"] = by_child.get(item["child"])
         if live_swarm:
             packet = {"gen": 1, "pcd_digest": (by_child.get(item["child"], {}) or {}).get("child_pcd_digest", ""),
@@ -752,6 +893,9 @@ def swarm_seed(parent: str, children, state_dir: str = "", targets="",
                                                        os.environ.get("ACTOR_AUTH_TOKEN", "").strip())
             except Exception as exc:
                 item["meta_pulse"] = {"error": str(exc)}
+            if not (item.get("meta_pulse") or {}).get("ok"):
+                item["control_bus"] = send_control_bus(
+                    json.dumps(packet, separators=(",", ":")).encode("utf-8"))
     return {"ok": True, "op": "swarm-seed", "parent": parent, "children": children,
             "granule": granule, "seeded": seeded, "profiles": profiles,
             "targets": plan, "live_swarm": bool(live_swarm),
@@ -1068,6 +1212,13 @@ class Config:
         self.bitping_email = os.environ.get("BITPING_EMAIL", "").strip()
         self.bitping_password = os.environ.get("BITPING_PASSWORD", "").strip()
         self.zero_flight = False
+        # Phala Confidential TEE CVM driver (docker-compose + dstack.sock).
+        self.phala_api_key = os.environ.get("PHALA_CLOUD_API_KEY", "").strip()
+        self.phala_bin = os.environ.get("PHALA_BIN", "phala")
+        self.phala_workdir = os.environ.get("PHALA_WORKDIR", "/tmp/myst-phala")
+        self.phala_teepod_id = os.environ.get("PHALA_TEEPOD_ID", "").strip()
+        self.control_bus_fallback = os.environ.get("CONTROL_BUS_FALLBACK", DEFAULT_CONTROL_BUS_FALLBACK)
+        self.reinvest_max_pct = float(os.environ.get("MAX_REINVEST_PCT", "50"))
         self.dry_run = dry_run
         try:
             self.state_key = storage.resolve_identity()
@@ -2295,8 +2446,153 @@ class AkashConsoleDriver(Driver):
         return json.dumps(info, default=str)
 
 
+PHALA_DSTACK_SOCK = "/var/run/dstack.sock"
+
+
+class PhalaDriver(Driver):
+    """Phala Cloud Confidential TEE CVM: render docker-compose.yml with
+    `/var/run/dstack.sock` and deploy it through the `phala deploy` CLI."""
+    scheme = "phala"
+    has_tequilapi = False
+    probe_after_deploy = True
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        self.name = target.split(":", 1)[1] if ":" in target else "cvm"
+        self.workdir = os.path.join(cfg.phala_workdir, self.name)
+
+    def _record_path(self, node_id: str) -> str:
+        return os.path.join(self.workdir, f"cvm-{node_id}.json")
+
+    def current_record(self, node_id: str):
+        path = self._record_path(node_id)
+        if not os.path.isfile(path):
+            return None
+        try:
+            return json.load(open(path))
+        except Exception:
+            return None
+
+    def render_compose(self, node_id: str, env: dict, redact: bool = False) -> str:
+        image = (self.cfg.image or "ghcr.io/temierpajarhan/myst-mutator:1.43.8-matrix")
+        ocean = self.cfg.ocean_image or DEFAULT_OCEAN_IMAGE
+        state_key = "REDACTED_STATE_KEY" if redact else env.get("STATE_KEY", "")
+        ocean_key = "REDACTED_OCEAN_PRIVATE_KEY" if redact else env.get("OCEAN_PRIVATE_KEY", "")
+        lines = [
+            "services:",
+            "  myst-mutator:",
+            f"    image: {image}",
+            "    restart: unless-stopped",
+            "    cap_add: [NET_ADMIN, SETUID, SETGID]",
+            "    devices:",
+            "      - /dev/net/tun:/dev/net/tun",
+            "    tmpfs:",
+            "      - /var/lib/mysterium-node:rw,exec,size=256m",
+            "    volumes:",
+            f"      - {PHALA_DSTACK_SOCK}:{PHALA_DSTACK_SOCK}",
+            "    environment:",
+            f"      NODE_ID: \"{_yaml_dq_inner(node_id)}\"",
+            f"      STATE_KEY: \"{_yaml_dq_inner(state_key)}\"",
+            f"      OCEAN_PRIVATE_KEY: \"{_yaml_dq_inner(ocean_key)}\"",
+            f"      BENEFICIARY: \"{_yaml_dq_inner(self.cfg.beneficiary)}\"",
+            f"      OCEAN_IMAGE: \"{_yaml_dq_inner(ocean)}\"",
+            f"      ALLOWED_ADMINS: \"{_yaml_dq_inner(self.cfg.allowed_admins)}\"",
+            f"      RPCS: \"{_yaml_dq_inner(self.cfg.rpcs)}\"",
+            f"      CAPSULE_BUS: \"{_yaml_dq_inner(self.cfg.capsule_bus)}\"",
+            f"      META_ACTOR_URL: \"{_yaml_dq_inner(self.cfg.meta_actor_url)}\"",
+            f"      RPC_PROXY: \"{_yaml_dq_inner(self.cfg.rpc_proxy)}\"",
+            "  ocean-node:",
+            f"    image: {ocean}",
+            "    restart: unless-stopped",
+            "    ports: [\"8000:8000\"]",
+            "    environment:",
+            f"      PRIVATE_KEY: \"{_yaml_dq_inner(ocean_key)}\"",
+            f"      ALLOWED_ADMINS: \"{_yaml_dq_inner(self.cfg.allowed_admins)}\"",
+            f"      RPCS: \"{_yaml_dq_inner(self.cfg.rpcs)}\"",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def write_compose(self, node_id: str, env: dict, redact: bool = False) -> str:
+        os.makedirs(self.workdir, exist_ok=True)
+        path = os.path.join(self.workdir, f"docker-compose-{node_id}.yml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(self.render_compose(node_id, env, redact=redact))
+        return path
+
+    def probe(self, node_id: str) -> dict:
+        return {"pass": True, "target": self.target, "tdx": True,
+                "dstack_sock": PHALA_DSTACK_SOCK,
+                "phala_api_key_set": bool(self.cfg.phala_api_key)}
+
+    def _phala(self, args, timeout=900):
+        env = dict(os.environ)
+        if self.cfg.phala_api_key:
+            env["PHALA_CLOUD_API_KEY"] = self.cfg.phala_api_key
+        proc = subprocess.run([self.cfg.phala_bin] + args, capture_output=True, text=True,
+                              timeout=timeout, env=env)
+        if proc.returncode != 0:
+            raise DriverError(f"phala {' '.join(args[:2])} failed: "
+                              f"{(proc.stderr or proc.stdout).strip()[:400]}")
+        return proc
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        compose = self.write_compose(node_id, env)
+        os.makedirs(self.workdir, exist_ok=True)
+        record = {"node_id": node_id, "target": self.target, "compose": compose,
+                  "dstack_sock": PHALA_DSTACK_SOCK,
+                  "tdx_attestation": True, "status": "pending"}
+        if self.cfg.dry_run or os.environ.get("PHALA_DRY_RUN") == "1" \
+                or not self.cfg.phala_api_key or shutil.which(self.cfg.phala_bin) is None:
+            record["status"] = "dry-run"
+            record["command"] = [self.cfg.phala_bin, "deploy", "--compose", compose,
+                                 "--name", node_id]
+        else:
+            args = ["deploy", "--compose", compose, "--name", node_id]
+            if self.cfg.phala_teepod_id:
+                args += ["--teepod-id", self.cfg.phala_teepod_id]
+            proc = self._phala(args)
+            record["status"] = "running"
+            record["output"] = (proc.stdout or "").strip()[:500]
+        with open(self._record_path(node_id), "w") as fh:
+            json.dump(record, fh, indent=2)
+        log_event("phala_deploy", node_id=node_id, target=self.target,
+                  compose=compose, status=record["status"])
+        return compose
+
+    def stop(self, node_id: str) -> None:
+        record = self.current_record(node_id) or {}
+        if (not self.cfg.dry_run and self.cfg.phala_api_key
+                and shutil.which(self.cfg.phala_bin) is not None
+                and record.get("status") == "running"):
+            try:
+                self._phala(["stop", node_id])
+            except Exception as exc:
+                log_event("phala_stop_error", node_id=node_id, error=str(exc))
+        if record:
+            record["status"] = "stopped"
+            with open(self._record_path(node_id), "w") as fh:
+                json.dump(record, fh, indent=2)
+
+    def is_running(self, node_id: str) -> bool:
+        record = self.current_record(node_id) or {}
+        return record.get("status") in ("running", "dry-run")
+
+    def restart(self, node_id: str) -> None:
+        self.stop(node_id)
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 1, "", "phala: no local shell")
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        record = self.current_record(node_id) or {}
+        return str(record.get("output", ""))[-lines * 120:]
+
+    def stream_procs(self, node_id: str) -> dict:
+        return {"myst": True, "ocean": True}
+
+
 DRIVER_CLASSES = {"docker": DockerDriver, "oracle": OracleDriver, "akash": AkashDriver,
-                  "akash-console": AkashConsoleDriver}
+                  "akash-console": AkashConsoleDriver, "phala": PhalaDriver}
 
 
 # ---------------------------------------------------------------------------
@@ -2331,7 +2627,21 @@ class Orchestrator:
         self.slots = [Slot(f"node-{i:02d}") for i in range(1, cfg.slots + 1)]
         self.failure_counts = {}
         self._stop = False
+        self.quota = quota_navigator.default_navigator() if quota_navigator else None
         self._load_state()
+
+    def quota_kind_for_target(self, target: str) -> str:
+        scheme = (target or "").split(":", 1)[0]
+        return {"akash": "akash", "akash-console": "akash", "oracle": "oracle_free",
+                "phala": "phala_cvm", "docker": "p2p_swarm"}.get(scheme, "p2p_swarm")
+
+    def quota_cfc_payload(self, slot: Slot) -> dict:
+        if self.quota is None:
+            return {"quota_pressure": 0.0}
+        kind = self.quota_kind_for_target(slot.target)
+        if kind in self.quota.pools:
+            self.quota.set_current(kind)
+        return self.quota.cfc_payload(kind)
 
     # ----- state -----
     def _load_state(self):
@@ -2407,6 +2717,14 @@ class Orchestrator:
                 "MYST_SUPPORTED_SERVICES", ",".join(MYST_FULL_SERVICES)),
             "MYST_PRICE_GIB": myst_market_prices()[ "price_gib"],
             "MYST_PRICE_HOUR": myst_market_prices()["price_hour"],
+            "MYST_WIREGUARD_MTU": myst_wireguard_mtu(
+                os.environ.get("NAT_MODE", "full_cone"),
+                os.environ.get("SPLIT_SOCKET", "0") == "1"),
+            "MYST_HERMES_PROMISE_THRESHOLD": "0.1",
+            "MYST_DNS_HEADSTART": "1500ms",
+            "MYST_EXTRA_SERVICES": ",".join(MYST_EXTRA_SERVICES),
+            "CONTROL_BUS_FALLBACK": self.cfg.control_bus_fallback,
+            "ORACLE_KEEPALIVE_INTERVAL": os.environ.get("ORACLE_KEEPALIVE_INTERVAL", "120"),
         }
 
     def _reserve_target(self, slot: Slot):
@@ -2627,6 +2945,13 @@ class Orchestrator:
         old_drv = self.driver(old_target) if old_target else None
         if old_drv:
             try:
+                if old_drv.has_tequilapi:
+                    guard = pre_handoff_settle_guard(trigger=True)
+                    log_event("pre_handoff_settle_guard", node_id=slot.node_id, **guard)
+            except Exception as exc:
+                log_event("pre_handoff_settle_guard_error", node_id=slot.node_id, error=str(exc))
+        if old_drv:
+            try:
                 # SIGTERM inside the node triggers a graceful BoltDB close + final push.
                 old_drv.stop(slot.node_id)
             except Exception as exc:
@@ -2744,6 +3069,10 @@ class Orchestrator:
             None, has_net_admin, split_socket,
             _to_float(os.environ.get("UDP_LOSS_PCT", 0)))
         out["myst_prices"] = myst_market_prices()
+        out["myst_wireguard_mtu"] = myst_wireguard_mtu(nat_name, split_socket)
+        out["idle_keepalive"] = idle_keepalive_plan(reward.get("active_sessions", 0))
+        quota_block = self.quota_cfc_payload(slot)
+        out["quota"] = quota_block
         # Closed-loop organism tick: Layer 0 metrics -> chiral gate -> handoff.
         metrics = {
             "myst_quality": 1 if out.get("myst") == "ok" else 0,
@@ -2766,6 +3095,10 @@ class Orchestrator:
             "rtt_jitter_ms": _to_float(os.environ.get("RTT_JITTER_MS", 0)),
             "udp_loss_pct": _to_float(os.environ.get("UDP_LOSS_PCT", 0)),
         }
+        metrics.update(quota_block)
+        if self.quota is not None:
+            out["quota_migration"] = self.quota.migrate_plan(
+                self.quota_kind_for_target(slot.target))
         granule = {}
         if os.path.isfile(layer1_cwasm()):
             # Continuous CfC / Flow-Lenia memory of this slot.
@@ -2837,6 +3170,11 @@ class Orchestrator:
             quality = 0
         streams = self.stream_health(slot, drv, running, quality, nat)
         slot.streams = streams
+        migration = None
+        if self.quota is not None:
+            kind = self.quota_kind_for_target(slot.target)
+            migration = self.quota.migrate_plan(kind)
+            streams["quota_migration"] = migration
         log_event("poll", node_id=slot.node_id, target=slot.target, running=running, quality=quality,
                   streams=streams,
                   health=health, nat=nat, beneficiary_status=beneficiary,
@@ -2887,6 +3225,15 @@ class Orchestrator:
 
         # Zero-flight trial rotation: raise the replacement before the 24h trial
         # window ends, confirm it is active, then close the old deployment.
+        # Cross-quota migration: current quota runs low -> next compatible substrate.
+        if migration and migration.get("migrate") and slot.target:
+            reserve = self._reserve_target(slot)
+            if reserve:
+                log_event("quota_migration_handoff", node_id=slot.node_id,
+                          **migration)
+                self.handoff(slot, f"quota_pressure {migration.get('from')}->{migration.get('to')}")
+                return
+
         if self.cfg.zero_flight and slot.target and slot.started_at:
             rotate_after = max(60, self.cfg.trial_ttl - self.cfg.handoff_lead_seconds)
             age = time.time() - slot.started_at

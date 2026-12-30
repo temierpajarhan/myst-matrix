@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Tests for QuotaNavigator, Phala driver, treasury and Pre-Handoff Settle Guard."""
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "matrix"))
+
+import quota_navigator  # noqa: E402
+import treasury  # noqa: E402
+import orchestrator  # noqa: E402
+
+
+class TestQuotaNavigator(unittest.TestCase):
+    def test_registry_has_all_quota_kinds(self):
+        nav = quota_navigator.default_navigator({})
+        for kind in ("akash", "oracle_free", "phala_cvm", "cloudflare_do",
+                     "arweave_turbo", "icp_canister", "skale_sfuel", "p2p_swarm"):
+            self.assertIn(kind, nav.pools)
+        self.assertTrue(nav.pool("phala_cvm").meta.get("tdx_attestation"))
+        self.assertEqual(nav.pool("arweave_turbo").limit, 100.0)
+        self.assertEqual(nav.pool("cloudflare_do").limit, 100000.0)
+
+    def test_cross_quota_migration_akash_phala_oracle(self):
+        nav = quota_navigator.default_navigator({})
+        nav.register("akash", 60, 24 * 3600, current=True)       # ~0.07 % left
+        nav.register("oracle_free", 4000, 10.0 * 1024, busy_pct_7d=35)
+        nav.register("phala_cvm", 20, 20, tdx_attestation=True)
+        nav.set_current("akash")
+        self.assertTrue(nav.should_migrate("akash", threshold=0.30))
+        first = nav.migrate_plan("akash", threshold=0.30)
+        self.assertTrue(first["migrate"])
+        self.assertEqual(first["to"], "phala_cvm")
+        self.assertEqual(first["target"], "phala:cvm")
+        self.assertEqual(first["carry"], ["state-bundle.age", "cfc_state.bin", "myst.db"])
+        self.assertEqual(first["transport"], ["umbral-pre", "rlnc", "iroh"])
+        self.assertLess(first["quota_pressure"], 0.30)
+        # Phala credits drop -> next hop is Oracle Free (or another compatible one)
+        nav.update("phala_cvm", 1.0)
+        nav.set_current("phala_cvm")
+        second = nav.migrate_plan("phala_cvm", threshold=0.30)
+        self.assertTrue(second["migrate"])
+        self.assertEqual(second["from"], "phala_cvm")
+        self.assertIn(second["to"], ("oracle_free", "p2p_swarm"))
+        self.assertGreater(second["score"], 0.0)
+
+    def test_quota_pressure_feeds_cfc_payload(self):
+        nav = quota_navigator.default_navigator({})
+        nav.set_current("akash")
+        payload = nav.cfc_payload()
+        self.assertIn("quota_pressure", payload)
+        self.assertAlmostEqual(payload["quota_pressure"], nav.headroom("akash"), places=5)
+        self.assertIn("oracle_free", payload["quota_pools"])
+        self.assertIn("oracle_activity_ok", payload)
+
+    def test_oracle_idle_activity_guard(self):
+        self.assertFalse(quota_navigator.oracle_activity_ok(12.0))
+        self.assertTrue(quota_navigator.oracle_activity_ok(25.0))
+
+    def test_sqlite_sync_roundtrip(self):
+        nav = quota_navigator.default_navigator({})
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "meta.sqlite")
+            out = nav.sync_sqlite(db)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["rows"], 8)
+            other = quota_navigator.QuotaNavigator()
+            self.assertEqual(other.load_sqlite(db), 8)
+            self.assertIn("akash", other.pools)
+
+    def test_phala_compose_mounts_dstack_sock(self):
+        cfg = orchestrator.Config(dry_run=True)
+        drv = orchestrator.PhalaDriver("phala:cvm", cfg)
+        compose = drv.render_compose("node-02", {"STATE_KEY": "secret", "OCEAN_PRIVATE_KEY": "0xabc"})
+        self.assertIn("/var/run/dstack.sock:/var/run/dstack.sock", compose)
+        self.assertIn("myst-mutator:", compose)
+        self.assertIn("ocean-node:", compose)
+        redacted = drv.render_compose("node-02", {"STATE_KEY": "secret"}, redact=True)
+        self.assertNotIn("secret", redacted)
+        # deploy in dry-run writes the compose file and a record
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg.phala_workdir = tmp
+            drv = orchestrator.PhalaDriver("phala:cvm", cfg)
+            path = drv.deploy("node-02", {"STATE_KEY": "s"})
+            self.assertTrue(os.path.isfile(path))
+            self.assertTrue(drv.is_running("node-02"))
+            self.assertEqual(drv.current_record("node-02")["status"], "dry-run")
+        self.assertIs(orchestrator.DRIVER_CLASSES["phala"], orchestrator.PhalaDriver)
+
+
+class TestTreasury(unittest.TestCase):
+    def _mock_rpc(self, raw_int):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1,
+                           "result": "0x" + format(raw_int, "x")}).encode()
+        cm = MagicMock()
+        cm.__enter__.return_value.read.return_value = body
+        cm.__enter__.return_value.status = 200
+        return cm
+
+    def test_read_polygon_balance(self):
+        with patch("treasury.urllib.request.urlopen",
+                   return_value=self._mock_rpc(137150320000000000)):
+            out = treasury.read_polygon_balance(rpc_url="http://rpc-proxy:8545")
+        self.assertTrue(out["ok"])
+        self.assertAlmostEqual(out["myst"], 0.13715032, places=8)
+        self.assertEqual(out["address"], "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5")
+
+    def test_net_profit(self):
+        p = treasury.net_profit(12.5, 4.0)
+        self.assertAlmostEqual(p["net_profit_usd"], 8.5)
+        self.assertTrue(p["profitable"])
+        p2 = treasury.net_profit(1.0, 3.0)
+        self.assertFalse(p2["profitable"])
+
+    def test_reinvest_guard_max_pct(self):
+        plan = treasury.reinvest_plan(100.0, max_reinvest_pct_value=25.0,
+                                      slot_cost_usd=10.0, dry_run=True)
+        self.assertTrue(plan["dry_run"])
+        self.assertAlmostEqual(plan["reinvest_budget_usd"], 25.0)
+        self.assertAlmostEqual(plan["remaining_usd"], 75.0)
+        self.assertEqual(plan["new_slots"], 2)
+        # Env guard is clamped to 0..100
+        env = {"MAX_REINVEST_PCT": "250"}
+        plan2 = treasury.reinvest_plan(100.0, env=env)
+        self.assertEqual(plan2["max_reinvest_pct"], 100.0)
+        env0 = {"MAX_REINVEST_PCT": "0"}
+        plan3 = treasury.reinvest_plan(100.0, env=env0)
+        self.assertAlmostEqual(plan3["reinvest_budget_usd"], 0.0)
+        self.assertEqual(plan3["reason"], "guard_zero")
+        # Loss -> nothing reinvested
+        plan4 = treasury.reinvest_plan(-5.0)
+        self.assertEqual(plan4["reason"], "no_profit")
+        self.assertAlmostEqual(plan4["reinvest_budget_usd"], 0.0)
+
+
+class TestPreHandoffSettleGuard(unittest.TestCase):
+    def _mock_tequilapi(self, payload, status=200):
+        body = json.dumps(payload).encode()
+        cm = MagicMock()
+        cm.__enter__.return_value.read.return_value = body
+        cm.__enter__.return_value.status = status
+        return cm
+
+    def test_below_threshold_packs_myst_db(self):
+        payload = {"history": [{"amount": 0.5, "status": "settled"}], "unsettled": 1.2}
+        with patch("orchestrator.urllib.request.urlopen",
+                   return_value=self._mock_tequilapi(payload)):
+            out = orchestrator.pre_handoff_settle_guard(trigger=True)
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["need_settle"])
+        self.assertFalse(out["triggered"])
+        self.assertTrue(out["pack_bundle"])
+        self.assertEqual(out["action"], "pack_myst_db_below_threshold")
+
+    def test_threshold_triggers_settle_before_handoff(self):
+        payload = {"history": [{"amount": 4.1, "status": "pending"}], "unsettled": 1.0}
+        calls = []
+
+        def fake_urlopen(req, timeout=5):
+            url = getattr(req, "full_url", str(req))
+            calls.append(url)
+            cm = MagicMock()
+            body = json.dumps(payload).encode() if "/transactor/settle/history" in url else b"{}"
+            cm.__enter__.return_value.read.return_value = body
+            cm.__enter__.return_value.status = 200
+            return cm
+        with patch("orchestrator.urllib.request.urlopen", side_effect=fake_urlopen):
+            out = orchestrator.pre_handoff_settle_guard(trigger=True)
+        self.assertTrue(out["need_settle"])
+        self.assertTrue(out["triggered"])
+        self.assertEqual(out["action"], "settle_then_pack")
+        self.assertTrue(any("/transactor/settle/history" in url for url in calls))
+        self.assertTrue(any(url.endswith("/transactor/settle") for url in calls))
+
+    def test_unreachable_is_non_fatal(self):
+        with patch("orchestrator.urllib.request.urlopen", side_effect=Exception("down")):
+            out = orchestrator.pre_handoff_settle_guard(trigger=True)
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["pack_bundle"])
+
+
+class TestControlBusAndIdle(unittest.TestCase):
+    def test_control_bus_endpoints(self):
+        eps = orchestrator.control_bus_endpoints({"CONTROL_BUS_FALLBACK": "wss://relay:443/control"})
+        self.assertEqual(eps[0], "iroh-gossip")
+        self.assertIn("wss://relay:443/control", eps)
+
+    def test_control_bus_fallback_sends_over_https(self):
+        cm = MagicMock()
+        cm.__enter__.return_value.status = 200
+        with patch("orchestrator.urllib.request.urlopen", return_value=cm) as urlopen:
+            out = orchestrator.send_control_bus(b"{}", urls=["https://gw:443/control"])
+        self.assertTrue(out["ok"])
+        self.assertTrue(urlopen.called)
+
+    def test_layer1_profile_has_mtu_and_quota(self):
+        prof = orchestrator.swarm_profile_for_env(
+            {"NAT_MODE": "symmetric", "HAS_NET_ADMIN": "1", "CPU_CORES": "4", "RAM_MB": "8192"})
+        self.assertEqual(prof["myst_wireguard_mtu"], "1280")
+        self.assertIn("quota_pressure", prof)
+        full = orchestrator.swarm_profile_for_env(
+            {"NAT_MODE": "full_cone", "HAS_NET_ADMIN": "1", "CPU_CORES": "4", "RAM_MB": "8192"})
+        self.assertEqual(full["myst_wireguard_mtu"], "")
+
+    def test_udp_degradation_prefers_new_protocols(self):
+        services = orchestrator.select_myst_services(
+            "full_cone", 10.0, False,
+            supported={"scraping", "data_transfer", "monitoring", "quic_scraping", "vless"},
+            udp_loss_pct=8.0)
+        self.assertEqual(services, "scraping,data_transfer,monitoring,quic_scraping,vless")
+
+    def test_idle_keepalive_switch(self):
+        busy = orchestrator.idle_keepalive_plan(2)
+        self.assertTrue(busy["proof_of_silence"])
+        self.assertFalse(busy["run_layer1_useful"])
+        idle = orchestrator.idle_keepalive_plan(0)
+        self.assertFalse(idle["proof_of_silence"])
+        self.assertTrue(idle["run_layer1_useful"])
+        self.assertIn("rlnc_recode", idle["tasks"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -54,6 +54,14 @@ echo "iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -j MASQUERADE"
 echo "# Preserve source ports (no SNAT on inbound)."
 echo "iptables -t nat -A PREROUTING -p udp --dport ${UDP_RANGE} -j NOTRACK"
 
+echo
+echo "# --- Pluggable Control Bus fallback (TLS/WebSocket :443 / MASQUE HTTP3) ---"
+echo "# If P2P iroh UDP is cut on the new host, the swarm brain and state-bundle"
+echo "# relay use this :443 gateway (MetaActor / Cloudflare / Nostr bridge)."
+echo "#   wss://${REMOTE_IP}:443/control    (WebSocket over TLS)"
+echo "#   https://${REMOTE_IP}:443/control  (HTTP/3 MASQUE-compatible gateway)"
+echo "# CONTROL_BUS_FALLBACK=wss://${REMOTE_IP}:443/control,https://${REMOTE_IP}:443/control"
+
 if [ "${1:-}" = "--apply" ]; then
   echo "apply not implemented in dry generator; run the printed commands as root" >&2
   exit 0

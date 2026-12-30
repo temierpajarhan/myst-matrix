@@ -583,7 +583,31 @@ select_myst_services() {
   _safe="${MYST_SAFE_EXIT:-0}"
   _net_admin="${HAS_NET_ADMIN:-1}"
   _split="${SPLIT_SOCKET:-0}"
-  _supported="${MYST_SUPPORTED_SERVICES:-scraping,data_transfer,dvpn,wireguard,monitoring}"
+  _supported="${MYST_SUPPORTED_SERVICES:-}"
+  if [ -z "$_supported" ]; then
+    _mb="${MYST_BIN:-}"
+    [ -n "$_mb" ] && [ -x "$_mb" ] || _mb="$(command -v myst 2>/dev/null || true)"
+    _help=""
+    [ -n "$_mb" ] && _help="$("$_mb" service --help 2>&1 || true)"
+    _supported=""
+    for _cand in scraping data_transfer dvpn wireguard monitoring quic_scraping vless openvpn; do
+      case "$_help" in
+        *"$_cand"*) if [ -z "$_supported" ]; then _supported="$_cand"; else _supported="$_supported,$_cand"; fi ;;
+      esac
+    done
+    [ -n "$_supported" ] || _supported="scraping,data_transfer,dvpn,wireguard,monitoring"
+    if [ -n "$_help" ]; then
+      case "$_help" in
+        *quic_scraping*) log "myst supports quic_scraping (UDP-degradation failover available)" ;;
+      esac
+      case "$_help" in
+        *vless*) log "myst supports vless (UDP-degradation failover available)" ;;
+      esac
+      case "$_help" in
+        *openvpn*) log "myst supports openvpn (UDP-degradation failover available)" ;;
+      esac
+    fi
+  fi
   _high=0
   case "$_safe" in 1|true|yes) _high=1 ;; esac
   if awk "BEGIN{exit !($_jitter > 50 || $_loss >= 5)}" 2>/dev/null; then _high=1; fi
@@ -593,6 +617,9 @@ select_myst_services() {
   if [ "$_high" = "1" ]; then _full=0; fi
   if [ "$_full" = "1" ]; then
     _order="scraping data_transfer dvpn wireguard monitoring"
+  elif [ "$_high" = "1" ]; then
+    # UDP degradation: prefer TCP/QUIC-framed protocols when the binary has them.
+    _order="scraping data_transfer monitoring quic_scraping vless openvpn"
   else
     _order="scraping data_transfer monitoring"
   fi
@@ -635,6 +662,25 @@ launch_myst() {
     *)
       log "myst has no --payment.price-* flags; using built-in pricing" ;;
   esac
+  # Competitive Hermes / DNS headstart flags only when the binary knows them.
+  case "$_myst_help" in
+    *--payments.hermes.promise.threshold*)
+      set -- "$@" --payments.hermes.promise.threshold="${MYST_HERMES_PROMISE_THRESHOLD:-0.1}" ;;
+  esac
+  case "$_myst_help" in
+    *--dns-resolution-headstart*)
+      set -- "$@" --dns-resolution-headstart="${MYST_DNS_HEADSTART:-1500ms}" ;;
+  esac
+  # Double encapsulation (WireGuard inside the split-socket tunnel): MTU 1280.
+  if [ "${SPLIT_SOCKET:-0}" = "1" ] || [ "${NAT_MODE:-full_cone}" != "full_cone" ]; then
+    case "$_myst_help" in
+      *--wireguard.mtu*)
+        set -- "$@" --wireguard.mtu="${MYST_WIREGUARD_MTU:-1280}"
+        log "wireguard.mtu=${MYST_WIREGUARD_MTU:-1280} (split-socket double encapsulation)" ;;
+      *)
+        log "myst has no --wireguard.mtu flag; split-socket MTU stays default" ;;
+    esac
+  fi
   if [ -n "$RPC_PROXY" ]; then
     set -- "$@" --ether.client.rpcl2="$RPC_PROXY"
   fi
@@ -787,9 +833,58 @@ sleep_interruptible() {
   SLEEP_PID=""
 }
 
+# Pre-Handoff Hermes Settle Guard: settle before the host stops when the
+# unsettled balance reached the threshold; always pack fresh myst.db + keystore.
+pre_handoff_settle_guard() {
+  TEQUILAPI="$TEQUILAPI" TEQUILAPI_USER="${TEQUILAPI_USER:-myst}" TEQUILAPI_PASS="${TEQUILAPI_PASS:-}" \
+  SETTLE_THRESHOLD_MYST="${SETTLE_THRESHOLD_MYST:-5}" python3 - <<'PY'
+import base64, json, os, urllib.request
+base = os.environ.get("TEQUILAPI", "http://127.0.0.1:4050").rstrip("/")
+headers = {}
+pw = os.environ.get("TEQUILAPI_PASS", "")
+if pw:
+    token = base64.b64encode((os.environ.get("TEQUILAPI_USER", "myst") + ":" + pw).encode()).decode()
+    headers["Authorization"] = "Basic " + token
+threshold = float(os.environ.get("SETTLE_THRESHOLD_MYST", "5"))
+try:
+    req = urllib.request.Request(base + "/transactor/settle/history", headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as r:
+        data = json.loads(r.read() or b"{}")
+except Exception as exc:
+    print(json.dumps({"ok": False, "unsettled": 0.0, "error": str(exc)[:120]}))
+    raise SystemExit(0)
+entries = data.get("history") if isinstance(data, dict) else data
+unsettled = float(data.get("unsettled", data.get("unsettled_balance", 0.0))) if isinstance(data, dict) else 0.0
+if isinstance(entries, list):
+    for item in entries:
+        if isinstance(item, dict) and str(item.get("status", "")).lower() in ("pending", "unsettled"):
+            unsettled += float(item.get("amount", 0.0) or 0.0)
+need = unsettled >= threshold
+triggered = False
+if need:
+    try:
+        post = urllib.request.Request(base + "/transactor/settle", data=b"{}", method="POST",
+                                      headers=dict(headers, **{"Content-Type": "application/json"}))
+        with urllib.request.urlopen(post, timeout=10) as resp:
+            triggered = 200 <= resp.status < 300
+    except Exception:
+        triggered = False
+print(json.dumps({"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
+                  "need_settle": need, "triggered": triggered,
+                  "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}))
+PY
+}
+
+# Useful Layer-1 idle work for Oracle Always Free quotas (<20% idle -> reclaim).
+idle_keepalive_task() {
+  holonomy_tick || true
+  log "idle keepalive: Layer 1 useful task (rlnc/dgm/cfc) while active_sessions=0"
+}
+
 cleanup() {
   trap - TERM INT
   log "SIGTERM/SIGINT received; graceful shutdown"
+  pre_handoff_settle_guard | sed 's/^/PRE_HANDOFF_SETTLE_GUARD=/' >&2 || true
   if [ -n "$SLEEP_PID" ]; then
     kill "$SLEEP_PID" 2>/dev/null || true
   fi
@@ -843,6 +938,7 @@ if wait_health; then
 fi
 
 PUSH_TIMER=0
+IDLE_TIMER=0
 while true; do
   sleep_interruptible 15
 
@@ -869,14 +965,23 @@ while true; do
   fi
 
   PUSH_TIMER=$((PUSH_TIMER + 15))
-  if [ "$PUSH_TIMER" -ge "$BACKUP_INTERVAL" ]; then
-    _active_sessions="$(active_client_sessions 2>/dev/null || echo 0)"
-    case "$_active_sessions" in ''|*[!0-9]*) _active_sessions=0 ;; esac
-    if [ "${_active_sessions:-0}" -gt 0 ]; then
+  IDLE_TIMER=$((IDLE_TIMER + 15))
+  _active_sessions="$(active_client_sessions 2>/dev/null || echo 0)"
+  case "$_active_sessions" in ''|*[!0-9]*) _active_sessions=0 ;; esac
+  if [ "${_active_sessions:-0}" -gt 0 ]; then
+    # Proof of Silence: myst gets 100% of the channel while clients are on.
+    IDLE_TIMER=0
+    if [ "$PUSH_TIMER" -ge "$BACKUP_INTERVAL" ]; then
       log "QoS: active client sessions ($_active_sessions); deferring state-bundle push"
-    else
+    fi
+  else
+    if [ "$PUSH_TIMER" -ge "$BACKUP_INTERVAL" ]; then
       push_state "periodic" || true
       PUSH_TIMER=0
+    fi
+    if [ "$IDLE_TIMER" -ge "${ORACLE_KEEPALIVE_INTERVAL:-120}" ]; then
+      idle_keepalive_task
+      IDLE_TIMER=0
     fi
   fi
 done

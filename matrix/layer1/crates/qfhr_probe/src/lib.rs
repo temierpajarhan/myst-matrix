@@ -310,6 +310,48 @@ impl ShadowMemory {
     pub fn bundles(&self) -> usize {
         self.bundles
     }
+
+    /// Granular `(ASN + region + transport)` path vector: a node on the same
+    /// ASN does not fail blindly; it changes the transport first.
+    pub fn path_vector(&self, asn: &str, region: &str, protocol: &str) -> Vec<u8> {
+        self.qf.from_seed(&format!(
+            "failed-path:asn={}:region={}:protocol={}",
+            asn.trim().to_ascii_lowercase(),
+            region.trim().to_ascii_lowercase(),
+            protocol.trim().to_ascii_lowercase()
+        ))
+    }
+
+    pub fn bundle_fail_path(&mut self, asn: &str, region: &str, protocol: &str) {
+        let failed = self.path_vector(asn, region, protocol);
+        self.bundle_fail(&failed);
+    }
+
+    pub fn resonance_path(&self, asn: &str, region: &str, protocol: &str) -> f32 {
+        let candidate = self.path_vector(asn, region, protocol);
+        self.resonance(&candidate)
+    }
+
+    pub fn blocks_path(&self, asn: &str, region: &str, protocol: &str, threshold: f32) -> bool {
+        self.resonance_path(asn, region, protocol) >= threshold
+    }
+}
+
+/// When a `(ASN + region + protocol)` path is blocked, try another transport
+/// before leaving the substrate: UDP WireGuard -> TCP scraping.
+pub fn transport_failover(protocol: &str, supported: &[&str]) -> String {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let wants_udp_free = matches!(proto.as_str(), "udp" | "wireguard" | "dvpn" | "quic");
+    if wants_udp_free {
+        let tcp: Vec<&str> = ["quic_scraping", "vless", "openvpn", "scraping", "data_transfer", "monitoring"]
+            .into_iter()
+            .filter(|name| supported.is_empty() || supported.contains(name))
+            .collect();
+        if !tcp.is_empty() {
+            return tcp.join(",");
+        }
+    }
+    supported.join(",")
 }
 
 /// Three-axis memory: `X0 * Pi(X1) * Pi^2(X2)`.
@@ -668,6 +710,20 @@ mod tests {
         assert!(hosting_choice.ocean);
         assert!(hosting_choice.relay);
         assert_eq!(hosting_choice.flavor, "IrohRelay");
+    }
+
+    #[test]
+    fn granular_shadow_separates_asn_region_protocol() {
+        let mut shadow = ShadowMemory::new(DEFAULT_DIM);
+        shadow.bundle_fail_path("AS64500", "eu-west", "udp");
+        assert!(shadow.resonance_path("as64500", "EU-WEST", "udp") > 0.0);
+        let blocked = shadow.resonance_path("AS64500", "eu-west", "udp");
+        let other = shadow.resonance_path("AS64500", "eu-west", "tcp");
+        assert!(blocked >= other, "same path must resonate at least as much");
+        assert_eq!(shadow.bundles(), 1);
+        // Transport failover keeps the host on TCP scraping, not dead.
+        let failover = transport_failover("udp", &["scraping", "data_transfer", "monitoring"]);
+        assert_eq!(failover, "scraping,data_transfer,monitoring");
     }
 
     #[test]

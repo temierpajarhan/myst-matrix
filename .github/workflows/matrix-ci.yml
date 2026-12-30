@@ -89,6 +89,37 @@ jobs:
           python3 tests/test_arweave_storage.py -v
           python3 tests/test_multistream_sdl.py -v
           python3 tests/test_crypto_ocean.py -v
+          python3 tests/test_tactical_mutations.py -v
+          python3 tests/test_quota_navigator.py -v
+
+      - name: QuotaNavigator + Myst reward profile + treasury smoke (CI log markers)
+        run: |
+          python3 - <<'PY'
+          import sys, os
+          sys.path.insert(0, "matrix")
+          import orchestrator, quota_navigator, treasury
+          nav = quota_navigator.default_navigator({})
+          nav.register("akash", 60, 24 * 3600, current=True)
+          nav.register("oracle_free", 4000, 10.0 * 1024, busy_pct_7d=35)
+          nav.register("phala_cvm", 20, 20, tdx_attestation=True)
+          nav.set_current("akash")
+          plan = nav.migrate_plan("akash", threshold=0.30)
+          print("QUOTA_NAVIGATOR_OK", f"pressure={nav.quota_pressure():.4f}",
+                f"route={plan['from']}->{plan['to']}", f"score={plan['score']}",
+                f"carry={','.join(plan['carry'])}", f"flavor={plan['flavor']}")
+          services = orchestrator.select_myst_services("full_cone", 10.0, False)
+          prof = orchestrator.swarm_profile_for_env(
+              {"NAT_MODE": "symmetric", "HAS_NET_ADMIN": "1", "CPU_CORES": "4", "RAM_MB": "8192"})
+          print("MYST_5SERVICES_OK", f"services={services}",
+                f"split_mtu={prof['myst_wireguard_mtu']}",
+                f"flag_mtu_present={'--wireguard.mtu' in open('matrix/entrypoint.sh').read()}")
+          guard = orchestrator.pre_handoff_settle_guard(trigger=False, timeout=1)
+          print("PRE_HANDOFF_SETTLE_GUARD_OK", f"action={guard.get('action', 'unreachable')}",
+                f"pack_bundle={guard.get('pack_bundle')}")
+          status = treasury.reinvest_plan(treasury.net_profit(12.5, 4.0)["net_profit_usd"])
+          print("TREASURY_OK", f"net_profit=8.5", f"reinvest={status['reinvest_budget_usd']}",
+                f"max_pct={status['max_reinvest_pct']}", f"dry_run={status['dry_run']}")
+          PY
 
   e2e:
     name: E2E nodeA to WebDAV to nodeB

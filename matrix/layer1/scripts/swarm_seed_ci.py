@@ -121,7 +121,14 @@ def main() -> int:
             "demand_iroh_relay": 1.0 if expected.get("relay") else 0.0,
             "earned_myst_per_hour": 1.5, "active_sessions": 2,
             "connect_fail_rate": 0.0,
+            "quota_pressure": profile.get("quota_pressure", 0.0),
+            "asn": "AS64500", "region": "eu-west", "protocol": "wireguard",
         }
+        check(profile.get("myst_wireguard_mtu") == ("1280" if expected["split"] else ""),
+              f"{name}: wireguard.mtu={'1280' if expected['split'] else 'default'}",
+              profile.get("myst_wireguard_mtu"))
+        check(isinstance(profile.get("quota_pressure"), float),
+              f"{name}: quota_pressure in CfC payload", profile.get("quota_pressure"))
         state_file = os.path.join(workdir, f"cfc_state-{name}.bin")
         tick = orchestrator.layer1_call(
             "swarm-tick", input=json.dumps(metrics), node_id=name,
@@ -145,6 +152,14 @@ def main() -> int:
                   f"{name}: :4050 reward metrics reach DgmArchive/ShadowMemory", reward)
             check(resonance.get("commute_128_b64") is not None,
                   f"{name}: commute(K, W_supply, F_demand) is 128-byte chiral message")
+            check("quota_pressure" in tick,
+                  f"{name}: quota_pressure reaches CfC/organism", tick.get("quota_pressure"))
+            granular = tick.get("shadow_granular") or {}
+            check(granular.get("asn") == "AS64500" and granular.get("region") == "eu-west",
+                  f"{name}: granular ShadowMemory (ASN+region+protocol)", granular)
+            check(bool(granular.get("transport_failover")),
+                  f"{name}: transport failover ready for blocked path",
+                  granular.get("transport_failover"))
 
     if failures:
         print(f"SWARM_SEED FAILED: {len(failures)} check(s)", file=sys.stderr)
@@ -155,6 +170,9 @@ def main() -> int:
           f"granule={granule.get('granule_id')} phi={seeded.get('phi_values')}", flush=True)
     print("SWARM_SEED_PROFILES_OK Full-Cone=5services Symmetric=Split-Socket "
           "Hosting2vCPU=Ocean/IrohRelay", flush=True)
+    pressures = {name: (prof or {}).get("quota_pressure") for name, prof in (out.get("profiles") or {}).items()}
+    print("SWARM_SEED_QUOTA_PRESSURE_OK", f"quota_pressure={pressures}",
+          "Symmetric-MTU=1280 GranularShadow=ASN+region+protocol", flush=True)
     return 0
 
 
