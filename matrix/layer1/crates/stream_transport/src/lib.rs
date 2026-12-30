@@ -146,6 +146,36 @@ pub async fn send_blob(
     Ok(())
 }
 
+/// Serve one blob to the first peer that connects, then close.
+pub async fn serve_blob(
+    endpoint: &Endpoint,
+    blob: &[u8],
+) -> Result<(), TransportError> {
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| TransportError("endpoint closed".into()))?;
+    let connection = incoming.await.map_err(err)?;
+    let (mut send, _recv) = connection.open_bi().await.map_err(err)?;
+    send.write_all(blob).await.map_err(err)?;
+    send.finish().map_err(err)?;
+    let _ = send.stopped().await;
+    Ok(())
+}
+
+/// Receive one blob from a peer identified by its id (discovery resolves it).
+pub async fn recv_blob(
+    endpoint: &Endpoint,
+    peer: iroh::EndpointId,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let addr = EndpointAddr::new(peer);
+    let connection = endpoint.connect(addr, LAYER1_ALPN).await.map_err(err)?;
+    let (_send, mut recv) = connection.accept_bi().await.map_err(err)?;
+    let buf = recv.read_to_end(max_bytes).await.map_err(err)?;
+    Ok(buf)
+}
+
 /// Accept one blob, capped at `max_bytes`.
 pub async fn accept_blob(endpoint: &Endpoint, max_bytes: usize) -> Result<Vec<u8>, TransportError> {
     let incoming = endpoint
