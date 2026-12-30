@@ -1,26 +1,26 @@
 {
-  "updated": "2026-12-30T18:13:24.670Z",
+  "updated": "2026-12-30T18:24:28.520Z",
   "capsule_sha256": "19604e65014f42cbb87ea907956da6d1d42d92010514240eecc0556d3615013a",
   "ipfs": {
     "cid": "bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi",
     "url": "ipfs://bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi",
     "gateway": "https://ipfs.io/ipfs/bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi",
-    "at": "2026-12-30T18:13:24.761Z"
+    "at": "2026-12-30T18:24:28.682Z"
   },
   "nostr": {
     "pubkey": "30c14c92370ee295e3e38a96bc306cc143c26c73e8c9b99f6a2d5019486f454f",
-    "event_id": "3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3",
-    "created_at": 1798654447,
+    "event_id": "6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52",
+    "created_at": 1798655109,
     "relays": [
       {
         "relay": "wss://nos.lol",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",true,\"\"]"
       },
       {
         "relay": "wss://relay.primal.net",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",true,\"\"]"
       },
       {
         "relay": "wss://relay.damus.io",
@@ -29,58 +29,58 @@
       },
       {
         "relay": "wss://relay.snort.social",
-        "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "ok": false,
+        "info": "timeout"
       },
       {
         "relay": "wss://offchain.pub",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",true,\"\"]"
       },
       {
         "relay": "wss://nostr.mom",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",true,\"\"]"
       },
       {
         "relay": "wss://relay.nostr.net",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",true,\"\"]"
       },
       {
         "relay": "wss://nostr.oxtr.dev",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",false,\"blocked\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",false,\"blocked\"]"
       },
       {
         "relay": "wss://relay.nostr.info",
         "ok": true,
-        "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",false,\"blocked: not accepted by this relay\"]"
+        "info": "[\"OK\",\"6373f40c4bd72e9927cb96a154adc18ca80f52979acafc1cdb2ff68208fc5a52\",false,\"blocked: not accepted by this relay\"]"
       }
     ],
-    "at": "2026-12-30T18:14:11.024Z"
+    "at": "2026-12-30T18:25:23.476Z"
   },
   "radicle": {
     "rid": "rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t",
     "pushed": true,
     "info": "pushed",
-    "at": "2026-12-30T18:14:14.088Z"
+    "at": "2026-12-30T18:25:27.427Z"
   },
   "arweave": {
     "pointer": "arweave://RapZY6XVuYY1b5MoqCbSXrzoJlTUFDHOJ79GV3DFJRI",
     "uploaded": false,
     "info": "unchanged, skipped",
-    "at": "2026-12-30T18:14:14.088Z"
+    "at": "2026-12-30T18:25:27.427Z"
   },
   "blossom": {
     "ok": true,
     "info": "uploaded",
-    "at": "2026-12-30T18:14:13.666Z"
+    "at": "2026-12-30T18:25:26.950Z"
   },
   "ipns": {
     "ok": true,
     "name": "/ipns/12D3KooWBn9i7x7AcEju7zQcFXXjvTT3jHqy9Hgf4zkZBeae3sK6",
     "cid": "bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi",
-    "at": "2026-12-30T18:14:06.988Z"
+    "at": "2026-12-30T18:25:09.763Z"
   }
 }

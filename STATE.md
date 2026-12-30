@@ -87,3 +87,6 @@
 - A12: Radicle — нода подключена к 3 пирам, seeding scope=all.
 - A13: quota_navigator расширен (blossom, ipns), всего 18 пулов.
 - A6 остаётся заблокирован (нет AKASH_API_KEY и др.); orchestrator --dry-run ok.
+
+## Локальная реплика (30.12.2026)
+- Запущен контейнер `myst2` (mysteriumnetwork/myst:latest) на 127.0.0.1:4450, volume `myst2-data`, статус Up, Node UI HTTP 200. Масштабирование локально без Web2.

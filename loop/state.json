@@ -1,5 +1,5 @@
 {
-  "tick": 24,
+  "tick": 25,
   "radicle": {
     "identity": true,
     "identityInfo": "Alias        temir | DID          did:key:z6MkqChzZQfko16u8UYgLzWaZkTnC4qARXPexHty9hpAAYik | Node         running (/Users/temierpajarh/.radicle/node/control.sock) | SSH          running (/private/tmp/com.apple.launchd.VM49t3Rtgu/Listeners) | ├╴Key (hash) SHA256:xnxepQMZFg/+HHuNFgT4uBPekyohRU8g06r7wIosPFg | └╴Key (full) ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ+2LuknhA3rrcG6gEi3yfXdB7d4KQwIZDy+OrhmFZYp",
@@ -7,11 +7,11 @@
     "rid": "rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t",
     "nodeRunning": true
   },
-  "lastTick": "2026-12-30T18:20:29.103Z",
+  "lastTick": "2026-12-30T18:25:29.216Z",
   "myst": {
     "process": true,
     "nodeui": 200,
     "identity": "0x6b26f9ed814d678f00cb4d62155978e04c538820"
   },
-  "next": "A6 Akash/Golem/Phala replica slots (BLOCKED: AKASH_API_KEY, BITPING_*, UR_JWT_B64, ARWEAVE_ED25519_KEY, REANIMATOR_TICK_TOKEN unset; orchestrator dry-run ok; docker daemon now available)"
+  "next": "A6 Akash/Golem/Phala replica slots (BLOCKED: no mainnet AKT funds; created Akash key temir (akash16f7...) and sandbox testnet key temir2 with 25 test AKT; sandbox deploy failed due to denom mismatch; orchestrator dry-run ok; myst image pulled)"
 }
