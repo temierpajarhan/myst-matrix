@@ -18,3 +18,7 @@
 ## Dead Ends
 - Internet access is unavailable in this environment (web search, DNS, Akash RPC all fail).
 - New free compute quotas cannot be discovered or deployed until connectivity returns.
+
+## Infra readiness
+- Installed phala CLI (v1.3.1) and nosana-node (v1.1.122) for future crypto-native deploys.
+- Akash CLI (2.4.1) ready with key temir.

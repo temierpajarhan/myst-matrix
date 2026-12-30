@@ -23,5 +23,5 @@
   "day_key": null,
   "daily_autonomy_commits": 0,
   "last_verified_at": "2026-12-30T19:00:00Z",
-  "next_action": "Wait for network; retry quota discovery and Akash deploy"
+  "next_action": "Wait for network; retry quota discovery and Akash/Phala/Nosana deploy"
 }
