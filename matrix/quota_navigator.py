@@ -137,7 +137,7 @@ SPILL_THRESHOLD = 0.95
 FREE_SEED_ORDER = (
     "p2p_swarm", "golem_provider", "oracle_free", "akash", "phala_cvm",
     "cloudflare_do", "arweave", "nostr", "iroh", "workerd_celld",
-    "arweave_turbo", "icp_canister", "skale_sfuel",
+    "blossom", "ipns", "arweave_turbo", "icp_canister", "skale_sfuel",
 )
 
 
@@ -219,6 +219,12 @@ def free_quota_navigator(env=None) -> "QuotaNavigator":
     nav.register("workerd_celld", float(env.get("WORKERD_REQUESTS_LEFT", 100000)),
                  FREE_CONTOUR_LIMITS["workerd_celld"]["limit"],
                  runtime="workerd", canister="celld")
+    nav.register("blossom", float(env.get("BLOSSOM_UPLOADS_LEFT", 50)),
+                 FREE_CONTOUR_LIMITS["blossom"]["limit"],
+                 servers=env.get("BLOSSOM_SERVERS", "https://blossom.primal.net"))
+    nav.register("ipns", float(env.get("IPNS_PUBLISHES_LEFT", 10)),
+                 FREE_CONTOUR_LIMITS["ipns"]["limit"],
+                 name=env.get("IPNS_NAME", ""))
     current = env.get("QUOTA_CURRENT", "p2p_swarm")
     if current in nav.pools:
         nav.current = current

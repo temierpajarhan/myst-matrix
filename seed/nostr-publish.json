@@ -1,17 +1,17 @@
 {
   "pubkey": "30c14c92370ee295e3e38a96bc306cc143c26c73e8c9b99f6a2d5019486f454f",
-  "event_id": "2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697",
-  "created_at": 1798653239,
+  "event_id": "3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3",
+  "created_at": 1798654447,
   "relays": [
     {
       "relay": "wss://nos.lol",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://relay.primal.net",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://relay.damus.io",
@@ -21,33 +21,33 @@
     {
       "relay": "wss://relay.snort.social",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://offchain.pub",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://nostr.mom",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://relay.nostr.net",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",true,\"\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",true,\"\"]"
     },
     {
       "relay": "wss://nostr.oxtr.dev",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",false,\"blocked\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",false,\"blocked\"]"
     },
     {
       "relay": "wss://relay.nostr.info",
       "ok": true,
-      "info": "[\"OK\",\"2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697\",false,\"blocked: not accepted by this relay\"]"
+      "info": "[\"OK\",\"3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3\",false,\"blocked: not accepted by this relay\"]"
     }
   ],
-  "at": "2026-12-30T17:54:03.934Z"
+  "at": "2026-12-30T18:14:11.024Z"
 }

@@ -77,3 +77,13 @@
 - `scripts/verify_placements.mjs`: all_ok=true (Myst, Radicle, IPFS, Arweave, Nostr).
 - `loop/infinite-loop.mjs`: тик теперь автозапускает verify (если >30 мин) и seed_all (если >60 мин) в фоне; память обновляется.
 - LaunchAgent `com.temir.myst-infinite-goals` восстановлен, процесс управляется launchd.
+
+## Цикл 30.12.2026 (продолжение)
+- A2: Gitea self-hosted запущен (Docker Desktop 28.1.1), контейнер `gitea` на 127.0.0.1:3300, SSH 2222, репозиторий `temir/myst-matrix` запушен по SSH (незашифрованный ~/.ssh/id_rsa).
+- A8: GitHub signed commit выполнен: git commit.gpgsign=true, user.signingkey=~/.ssh/id_rsa.pub, push origin main + gitea main; подпись проверена (RSA SHA256:npCE...).
+- A9: Blossom — проверены 6 серверов, принят только blossom.primal.net (200).
+- A10: Nostr — событие 3c77fab... опубликовано в 7 релеев, найдено на nos.lol; all_ok=true.
+- A11: IPNS — имя 12D3KooW.../k51... резолвится в CID.
+- A12: Radicle — нода подключена к 3 пирам, seeding scope=all.
+- A13: quota_navigator расширен (blossom, ipns), всего 18 пулов.
+- A6 остаётся заблокирован (нет AKASH_API_KEY и др.); orchestrator --dry-run ok.

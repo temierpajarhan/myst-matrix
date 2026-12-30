@@ -1,1 +1,1 @@
-["A1 Radicle identity + init + publish","A2 Forgejo/Gitea self-hosted (docker, SSH keys)","A3 IPFS pin capsule","A4 Arweave meta-capsule upload","A5 Nostr/Blossom signed event","A6 Akash/Golem/Phala replica slots","A7 Jupyter bootstrap notebook","A8 GitHub signed commit of capsule"]
+["A6 Akash/Golem/Phala replica slots (BLOCKED: env keys missing)","A9 Blossom additional servers","A10 Nostr more relays","A11 IPNS refresh","A12 Radicle peers","A13 Quota scan new free crypto-native compute"]

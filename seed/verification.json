@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-30T17:54:48.771Z",
+  "checked_at": "2026-12-30T18:14:28.491Z",
   "all_ok": true,
   "results": {
     "myst_nodeui": {
@@ -30,7 +30,7 @@
     },
     "nostr_event": {
       "ok": true,
-      "event_id": "2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697",
+      "event_id": "3c77fabfab64ba870e73ddd5036ec212d1320b8c947f29cd78a94b1902198bb3",
       "info": "found"
     },
     "blossom": {

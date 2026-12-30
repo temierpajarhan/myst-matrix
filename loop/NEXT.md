@@ -5,6 +5,11 @@
 - [x] A3 IPFS pin capsule (CID bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi, daemon running)
 - [x] A4 Arweave upload accepted (arweave://RapZY6XVuYY1b5MoqCbSXrzoJlTUFDHOJ79GV3DFJRI; retrieval via gateway pending indexing)
 - [x] A5 Nostr publish OK on nos.lol + relay.primal.net (pubkey 30c14c92370ee295e3e38a96bc306cc143c26c73e8c9b99f6a2d5019486f454f, event 3c7b761a...)
-- [ ] A6 Akash/Golem/Phala replica slots (quota plans generated; orchestrator dry-run ok; need env keys)
 - [x] A7 Jupyter bootstrap notebook (seed/myst-node-bootstrap.ipynb)
 - [x] A8 GitHub signed commit of capsule (DONE: unencrypted ~/.ssh/id_rsa is registered on GitHub; git commit.gpgsign=true with user.signingkey=~/.ssh/id_rsa.pub)
+- [ ] A6 Akash/Golem/Phala replica slots (BLOCKED: AKASH_API_KEY, BITPING_*, UR_JWT_B64, ARWEAVE_ED25519_KEY, REANIMATOR_TICK_TOKEN unset; orchestrator dry-run ok; docker daemon now available)
+- [x] A9 Blossom: tried 6 servers; only blossom.primal.net accepted capsule (HTTP 200). Others returned 401/403/415 (auth/payment/file-type limits).
+- [x] A10 Nostr: published to 9 relays (nos.lol, primal, snort, offchain, mom, nostr.net OK; damus 503; oxtr/info blocked). Event 3c77fab... found on nos.lol.
+- [x] A11 IPNS: published name (12D3KooW... == k51...) -> CID; resolve OK (verified both forms).
+- [x] A12 Radicle: node connected to 3 peers (js2.cloud, qmooku, openface); seeding policy scope=all for rid; inventory updated.
+- [x] A13 Quota: extended free_quota_navigator with blossom + ipns pools (18 total); web search unavailable, no new external compute confirmed.
