@@ -933,6 +933,84 @@ def swarm_target_plan(children, targets, parent: str = "node-01") -> list:
     return plan
 
 
+def free_quota_serial_plan(children, env=None, start: str = None,
+                           threshold: float = None) -> dict:
+    """Serial seed plan across all active free quotas (no 5 MYST wait).
+
+    Uses QuotaNavigator.free_quota_navigator: Arweave, Nostr, Iroh, workerd/celld
+    are added to the legacy 9 pools.  When quota usage is above 0.95 the series
+    spills to the next free quota and carries state-bundle.age + cfc_state.bin +
+    myst.db over umbral-pre + rlnc + iroh.
+    """
+    env = env if env is not None else os.environ
+    if quota_navigator is None:
+        return {"ok": False, "reason": "quota_navigator_unavailable", "plan": []}
+    nav = quota_navigator.free_quota_navigator(env)
+    thr = quota_navigator.SPILL_THRESHOLD if threshold is None else float(threshold)
+    plan = nav.serial_seed_plan(children, start=start or env.get("QUOTA_CURRENT"), threshold=thr)
+    plan["ok"] = True
+    plan["threshold"] = thr
+    plan["spill_threshold"] = quota_navigator.SPILL_THRESHOLD
+    plan["snapshot"] = nav.snapshot()
+    return plan
+
+
+def myst_live_feed(tequilapi_base: str = "", password: str = "",
+                   balance_myst: float = None, env=None) -> dict:
+    """Read live myst :4050 sessions/stats/earnings and the MYST balance,
+    then feed them into the orchestrator + QuotaNavigator.
+
+    treasury.py does not block series: treasury_blocks_series is always False,
+    the balance is only recorded on 0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5.
+    """
+    env = env if env is not None else os.environ
+    base = (tequilapi_base or env.get("TEQUILAPI_URL", "http://127.0.0.1:4050")).rstrip("/")
+    password = password or env.get("MYST_TEQUILAPI_PASSWORD", "")
+    headers = {"Accept": "application/json"}
+    if password:
+        token = base64.b64encode(("myst:" + password).encode()).decode()
+        headers["Authorization"] = "Basic " + token
+
+    def fetch(path):
+        req = urllib.request.Request(base + path, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+
+    out = {"ok": False, "base": base, "balance_myst": balance_myst,
+           "treasury_blocks_series": False,
+           "payout_address": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+           "sessions": 0, "stats": None, "earnings": None, "errors": []}
+    try:
+        data = fetch("/sessions")
+        items = data.get("items") if isinstance(data, dict) else data
+        out["sessions"] = len(items or [])
+        out["sessions_raw"] = data
+        out["ok"] = True
+    except Exception as exc:
+        out["errors"].append("sessions: " + str(exc))
+    try:
+        day = fetch("/node/provider/sessions?range=1d")
+        day_items = day.get("sessions") if isinstance(day, dict) else day
+        out["sessions_1d"] = len(day_items or [])
+    except Exception as exc:
+        out["errors"].append("sessions_1d: " + str(exc))
+    try:
+        out["stats"] = fetch("/sessions/stats-aggregated")
+        out["ok"] = True
+    except Exception as exc:
+        out["errors"].append("stats: " + str(exc))
+    try:
+        out["earnings"] = fetch("/node/provider/service-earnings")
+    except Exception as exc:
+        out["errors"].append("earnings: " + str(exc))
+    if quota_navigator is not None:
+        nav = quota_navigator.free_quota_navigator(env)
+        out["quota"] = nav.cfc_payload()
+        out["quota_snapshot"] = nav.snapshot()
+        out["quota_plan"] = nav.serial_seed_plan(["node-02", "node-03"])
+    return out
+
+
 def swarm_seed(parent: str, children, state_dir: str = "", targets="",
                live_swarm: bool = False, granule_url: str = DEFAULT_GRANULE_URL,
                expected_granule: str = DEFAULT_GRANULE_ID, now: int = None,
@@ -983,10 +1061,18 @@ def swarm_seed(parent: str, children, state_dir: str = "", targets="",
         if child in by_child:
             by_child[child]["profile"] = profiles[child]
             by_child[child]["env"] = env
+    quota_plan = free_quota_serial_plan(children, os.environ)
+    quota_by_child = {q.get("child"): q for q in (quota_plan.get("plan") or [])
+                      if isinstance(q, dict)}
     plan = swarm_target_plan(children, targets, parent)
     for item in plan:
         item["profile"] = profiles.get(item["child"])
-        item["quota_pressure"] = (profiles.get(item["child"]) or {}).get("quota_pressure", 0.0)
+        qitem = quota_by_child.get(item["child"], {})
+        item["quota"] = qitem.get("quota")
+        item["quota_target"] = qitem.get("target")
+        item["quota_pressure"] = qitem.get("pressure",
+                                           (profiles.get(item["child"]) or {}).get("quota_pressure", 0.0))
+        item["carry"] = qitem.get("carry", [])
         item["capsule"] = by_child.get(item["child"])
         if live_swarm:
             packet = {"gen": 1, "pcd_digest": (by_child.get(item["child"], {}) or {}).get("child_pcd_digest", ""),
@@ -1011,7 +1097,7 @@ def swarm_seed(parent: str, children, state_dir: str = "", targets="",
     return {"ok": True, "op": "swarm-seed", "parent": parent, "children": children,
             "granule": granule, "seeded": seeded, "profiles": profiles,
             "targets": plan, "live_swarm": bool(live_swarm),
-            "edge_density": density,
+            "edge_density": density, "quota_plan": quota_plan,
             "envs": envs}
 
 

@@ -1,0 +1,485 @@
+name: swarm-live-flight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  packages: read
+
+env:
+  STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-live-flight-ephemeral-state-key-2026-change-me-0123456789' }}
+  BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
+  EXPECTED_GRANULE: "granule://851812086d292c34a37b0b410fba27062e5e0a40cce5cecd47caa8e668850b81"
+  GRANULE_URL: "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
+  IMAGE: "ghcr.io/${{ github.repository_owner }}/myst-mutator:1.43.8-matrix"
+
+jobs:
+  seed-pole:
+    name: seed-pole (Arweave granule -> swarm-seed node-02,node-03 -> nostr://)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps (zstd, blake3)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          python3 -m pip install --quiet blake3
+
+      - name: Download layer1 release bundle (layer1-latest)
+        run: |
+          mkdir -p "$RUNNER_TEMP/l1"
+          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
+            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
+          chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
+          ls -l "$RUNNER_TEMP/l1"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: swarm-seed node-02,node-03 from the Arweave granule + free quota serial plan
+        run: |
+          python3 matrix/layer1/scripts/swarm_live_seed.py \
+            --bridge "$RUNNER_TEMP/l1/layer1-bridge" \
+            --cwasm "$RUNNER_TEMP/l1/cfc_granule.cwasm" \
+            --wasm "$RUNNER_TEMP/l1/cfc_granule.wasm" \
+            --url "$GRANULE_URL" --expected "$EXPECTED_GRANULE" \
+            --state-dir "$RUNNER_TEMP/seed-state" \
+            --out "$RUNNER_TEMP/seed-tasks.json"
+          test -s "$RUNNER_TEMP/seed-tasks.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("SEED_DOC tasks=%d granules=%s" % (len(d["tasks"]), d["granule_id"])); print("QUOTA_PLAN", json.dumps(d.get("quota_plan",{}).get("quotas")))' "$RUNNER_TEMP/seed-tasks.json"
+
+      - name: Publish seed tasks to live nostr:// (kind:30078)
+        run: |
+          node matrix/nostr_bus.mjs pub --d "matrix-swarm-seed-${GITHUB_RUN_ID}" \
+            --content "@$RUNNER_TEMP/seed-tasks.json" \
+            --tag kind=swarm-seed --tag run="${GITHUB_RUN_ID}" \
+            --tag granule="$EXPECTED_GRANULE"
+
+      - name: Upload seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: seed-pole-tasks
+          path: ${{ runner.temp }}/seed-tasks.json
+          if-no-files-found: error
+
+  worker-pole-a:
+    name: worker-pole-a (Машина 2 - granule, nostr, iroh minus, myst-mutator state)
+    needs: seed-pole
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps (zstd, blake3)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          python3 -m pip install --quiet blake3
+
+      - name: Download layer1 release bundle (layer1-latest)
+        run: |
+          mkdir -p "$RUNNER_TEMP/l1"
+          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
+            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
+          chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
+
+      - name: Download and verify the Arweave granule
+        run: |
+          mkdir -p "$RUNNER_TEMP/granule"
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "matrix")
+          import orchestrator
+          out = orchestrator.download_verify_granule(
+              os.environ["GRANULE_URL"], os.environ["EXPECTED_GRANULE"],
+              os.path.join(os.environ["RUNNER_TEMP"], "granule", "cfc_granule.wasm"))
+          print("GRANULE_VERIFY " + json.dumps({k: out.get(k) for k in ("granule_id", "bytes", "verified", "downloaded")}))
+          assert out.get("verified") and out.get("granule_id") == os.environ["EXPECTED_GRANULE"]
+          PY
+
+      - name: Read tasks from live nostr://
+        run: |
+          node matrix/nostr_bus.mjs wait --d "matrix-swarm-seed-${GITHUB_RUN_ID}" \
+            --timeout 600 --out "$RUNNER_TEMP/seed-tasks.json"
+          python3 - <<'PY'
+          import json, os
+          doc = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "seed-tasks.json")))
+          task = next((t for t in doc["tasks"] if t["node"] == "node-02"), None)
+          assert task, "task for node-02 not found"
+          print("NOSTR_TASK node-02 role=%s granule=%s handshake=%s" % (
+              task.get("role"), task.get("granule_id"), task.get("handshake")))
+          print("QUOTA node-02", task.get("quota"), task.get("quota_target"), task.get("carry"))
+          PY
+
+      - name: Build node-02 profile (symmetric, Split-Socket, EdgeDensitySwitch, MTU 1280)
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "matrix")
+          import orchestrator
+          env = {"NAT_MODE": "symmetric", "HAS_NET_ADMIN": "1", "SPLIT_SOCKET": "1",
+                 "CPU_CORES": "4", "RAM_MB": "8192"}
+          prof = orchestrator.swarm_profile_for_env(env)
+          print("PROFILE " + json.dumps({k: prof[k] for k in (
+              "nat_mode", "myst_services", "split_socket", "myst_wireguard_mtu",
+              "quota_pressure", "flavor")}))
+          assert prof["myst_wireguard_mtu"] == "1280"
+          assert "wireguard" in prof["myst_services"]
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "node-02-profile.json"), "w") as fh:
+              json.dump(prof, fh)
+          with open(os.environ["GITHUB_ENV"], "a") as fh:
+              fh.write("MYST_SERVICES_A=%s\n" % prof["myst_services"])
+              fh.write("MYST_MTU_A=%s\n" % prof["myst_wireguard_mtu"])
+          PY
+
+      - name: Seed cfc_state-node-02.bin with the real granule (swarm-tick)
+        run: |
+          mkdir -p "$RUNNER_TEMP/state"
+          "$RUNNER_TEMP/l1/layer1-bridge" --op swarm-tick \
+            --input '{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400}' \
+            --node-id node-02 \
+            --state-file "$RUNNER_TEMP/state/cfc_state-node-02.bin" \
+            --cwasm "$RUNNER_TEMP/l1/cfc_granule.cwasm" \
+            --wasm "$RUNNER_TEMP/l1/cfc_granule.wasm" > "$RUNNER_TEMP/state/swarm-tick.json" || true
+          test -s "$RUNNER_TEMP/state/cfc_state-node-02.bin"
+          ls -l "$RUNNER_TEMP/state"
+
+      - name: Start myst-mutator nodeA (Машина 2) with myst state on tmpfs
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker run -d --name nodeA \
+            --tmpfs /var/lib/mysterium-node:rw,exec,size=256m \
+            --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+            --device /dev/net/tun \
+            -v "$RUNNER_TEMP/state:/state" \
+            -e STATE_KEY="$STATE_KEY" \
+            -e NODE_ID=node-02 \
+            -e STATE_URL=file:///state/state-bundle.age \
+            -e STATE_PUSH_URL=file:///state/state-bundle.age \
+            -e BENEFICIARY="$BENEFICIARY" \
+            -e NAT_MODE=symmetric \
+            -e SPLIT_SOCKET=1 \
+            -e MYST_SERVICES="$MYST_SERVICES_A" \
+            -e MYST_WIREGUARD_MTU="$MYST_MTU_A" \
+            -e LAYER1_STATE_DIR=/var/lib/mysterium-node/layer1 \
+            -e LAYER1_BUNDLE_URL="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+                 | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')" \
+            -e BACKUP_INTERVAL=20 \
+            "$IMAGE"
+          sleep 8
+          docker cp "$RUNNER_TEMP/state/cfc_state-node-02.bin" nodeA:/var/lib/mysterium-node/layer1/ 2>/dev/null || true
+          docker logs nodeA 2>&1 | tail -40
+
+      - name: Wait for nodeA identity and state-bundle.age
+        run: |
+          ID_A=""
+          for i in $(seq 1 60); do
+            ID_A="$(docker exec -i -e TEQUILAPI_USER=myst nodeA python3 - <<'PY' 2>/dev/null || true
+          import base64, json, os, urllib.request
+          key = os.environ.get("STATE_KEY", "")
+          import subprocess
+          passwd = subprocess.run(["python3", "/opt/matrix/nodecfg.py", "password", "tequilapi"],
+                                  capture_output=True, text=True, env=dict(os.environ, STATE_KEY=key, NODE_ID="node-02")).stdout.strip()
+          auth = "Basic " + base64.b64encode(("myst:" + passwd).encode()).decode()
+          req = urllib.request.Request("http://127.0.0.1:4050/identities", headers={"Authorization": auth})
+          try:
+              with urllib.request.urlopen(req, timeout=5) as r:
+                  body = json.loads(r.read() or b"{}")
+              ids = body.get("identities") if isinstance(body, dict) else body
+              print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
+          except Exception:
+              print("")
+          PY
+          )"
+            if [ -n "$ID_A" ]; then break; fi
+            if ! docker inspect -f '{{.State.Running}}' nodeA | grep -q true; then
+              echo "nodeA exited early"; docker logs nodeA; exit 1
+            fi
+            sleep 5
+          done
+          if [ -z "$ID_A" ]; then echo "no identity on nodeA"; docker logs nodeA | tail -80; exit 1; fi
+          echo "ID_A=$ID_A"
+          echo "ID_A=$ID_A" >> "$GITHUB_ENV"
+          echo "$ID_A" > "$RUNNER_TEMP/state/nodeA-identity.txt"
+
+      - name: Stop nodeA (SIGTERM final state push to state-bundle.age)
+        run: |
+          docker stop -t 25 nodeA
+          docker logs nodeA 2>&1 | tail -40
+          docker cp nodeA:/var/lib/mysterium-node/layer1/cfc_state-node-02.bin "$RUNNER_TEMP/state/cfc_state-restored.bin" 2>/dev/null || true
+          docker rm nodeA || true
+          ls -l "$RUNNER_TEMP/state"
+          test -s "$RUNNER_TEMP/state/state-bundle.age"
+          head -c 30 "$RUNNER_TEMP/state/state-bundle.age" | grep -q "age-encryption.org"
+          echo "STATE_BUNDLE_AGE_OK bytes=$(wc -c < "$RUNNER_TEMP/state/state-bundle.age")"
+          python3 - <<'PY'
+          import json, os
+          meta = {"node": "node-02", "host": os.environ.get("RUNNER_NAME", ""),
+                  "identity": open(os.path.join(os.environ["RUNNER_TEMP"], "state", "nodeA-identity.txt")).read().strip(),
+                  "run_id": os.environ.get("GITHUB_RUN_ID", "")}
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "state", "pole-a-meta.json"), "w") as fh:
+              json.dump(meta, fh, indent=2)
+          print("POLE_A_META " + json.dumps(meta))
+          PY
+
+      - name: Upload pole-a-state artifact (state for Машина 3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pole-a-state
+          path: |
+            ${{ runner.temp }}/state/state-bundle.age
+            ${{ runner.temp }}/state/cfc_state-restored.bin
+            ${{ runner.temp }}/state/nodeA-identity.txt
+            ${{ runner.temp }}/state/pole-a-meta.json
+          if-no-files-found: error
+
+      - name: Live dialectica-node Pole - (iroh 1.7 + swarm_gossip, endpoint in nostr://)
+        run: |
+          python3 matrix/layer1/scripts/pole_minus.py \
+            --bridge "$RUNNER_TEMP/l1/layer1-bridge" \
+            --wasm "$RUNNER_TEMP/granule/cfc_granule.wasm" \
+            --gen 1 --text "swarm-live-flight-gen1" \
+            --endpoint-d "matrix-swarm-endpoint-${GITHUB_RUN_ID}" \
+            --result "$RUNNER_TEMP/minus-result.json"
+          cat "$RUNNER_TEMP/minus-result.json"
+
+      - name: Upload minus result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pole-a-minus-result
+          path: ${{ runner.temp }}/minus-result.json
+          if-no-files-found: warn
+
+  worker-pole-b:
+    name: worker-pole-b (Машина 3 - state restore, iroh plus, gen 1->2, rlnc)
+    needs: seed-pole
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install deps (zstd, blake3)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          python3 -m pip install --quiet blake3
+
+      - name: Download layer1 release bundle (layer1-latest)
+        run: |
+          mkdir -p "$RUNNER_TEMP/l1"
+          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
+            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
+          chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
+
+      - name: Download and verify the Arweave granule
+        run: |
+          mkdir -p "$RUNNER_TEMP/granule"
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "matrix")
+          import orchestrator
+          out = orchestrator.download_verify_granule(
+              os.environ["GRANULE_URL"], os.environ["EXPECTED_GRANULE"],
+              os.path.join(os.environ["RUNNER_TEMP"], "granule", "cfc_granule.wasm"))
+          print("GRANULE_VERIFY " + json.dumps({k: out.get(k) for k in ("granule_id", "bytes", "verified", "downloaded")}))
+          assert out.get("verified") and out.get("granule_id") == os.environ["EXPECTED_GRANULE"]
+          PY
+
+      - name: Read tasks from live nostr://
+        run: |
+          node matrix/nostr_bus.mjs wait --d "matrix-swarm-seed-${GITHUB_RUN_ID}" \
+            --timeout 600 --out "$RUNNER_TEMP/seed-tasks.json"
+
+      - name: Wait for pole-a-state artifact from Машина 2 (REST API)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 matrix/layer1/scripts/gh_artifact_wait.py \
+            --name pole-a-state --out "$RUNNER_TEMP/pole-a-state" --timeout 1500
+          ls -l "$RUNNER_TEMP/pole-a-state"
+          head -c 30 "$RUNNER_TEMP/pole-a-state/state-bundle.age" | grep -q "age-encryption.org"
+          cp "$RUNNER_TEMP/pole-a-state/state-bundle.age" "$RUNNER_TEMP/state-bundle.age"
+          echo "STATE_BUNDLE_FROM_MACHINE_2 bytes=$(wc -c < "$RUNNER_TEMP/state-bundle.age")"
+
+      - name: Start myst-mutator nodeB (Машина 3) restoring state-bundle.age from Машина 2
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          mkdir -p "$RUNNER_TEMP/b-state"
+          cp "$RUNNER_TEMP/pole-a-state/state-bundle.age" "$RUNNER_TEMP/b-state/state-bundle.age"
+          docker run -d --name nodeB \
+            --tmpfs /var/lib/mysterium-node:rw,exec,size=256m \
+            --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID \
+            --device /dev/net/tun \
+            -v "$RUNNER_TEMP/b-state:/state" \
+            -e STATE_KEY="$STATE_KEY" \
+            -e NODE_ID=node-02 \
+            -e STATE_URL=file:///state/state-bundle.age \
+            -e STATE_PUSH_URL=file:///state/state-bundle.age \
+            -e BENEFICIARY="$BENEFICIARY" \
+            -e NAT_MODE=symmetric -e SPLIT_SOCKET=1 \
+            -e MYST_SERVICES="scraping,data_transfer,dvpn,wireguard,monitoring" \
+            -e MYST_WIREGUARD_MTU=1280 \
+            -e LAYER1_STATE_DIR=/var/lib/mysterium-node/layer1 \
+            -e LAYER1_BUNDLE_URL="$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest" \
+                 | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')" \
+            -e BACKUP_INTERVAL=20 \
+            "$IMAGE"
+          sleep 10
+          docker logs nodeB 2>&1 | grep -iE "restor|state|bundle|granule|layer1" | head -30 || true
+
+      - name: Verify identity and restored state on nodeB (Машина 3)
+        run: |
+          docker exec nodeB sh -c 'ls -la /var/lib/mysterium-node /var/lib/mysterium-node/layer1 2>&1 || true'
+          ID_B=""
+          for i in $(seq 1 60); do
+            ID_B="$(docker exec -i -e TEQUILAPI_USER=myst nodeB python3 - <<'PY' 2>/dev/null || true
+          import base64, json, os, subprocess, urllib.request
+          passwd = subprocess.run(["python3", "/opt/matrix/nodecfg.py", "password", "tequilapi"],
+                                  capture_output=True, text=True,
+                                  env=dict(os.environ, STATE_KEY=os.environ.get("STATE_KEY", ""), NODE_ID="node-02")).stdout.strip()
+          auth = "Basic " + base64.b64encode(("myst:" + passwd).encode()).decode()
+          req = urllib.request.Request("http://127.0.0.1:4050/identities", headers={"Authorization": auth})
+          try:
+              with urllib.request.urlopen(req, timeout=5) as r:
+                  body = json.loads(r.read() or b"{}")
+              ids = body.get("identities") if isinstance(body, dict) else body
+              print(ids[0]["id"] if ids and isinstance(ids[0], dict) else "")
+          except Exception:
+              print("")
+          PY
+          )"
+            if [ -n "$ID_B" ]; then break; fi
+            if ! docker inspect -f '{{.State.Running}}' nodeB | grep -q true; then
+              echo "nodeB exited early"; docker logs nodeB | tail -80; exit 1
+            fi
+            sleep 5
+          done
+          ID_A="$(cat "$RUNNER_TEMP/pole-a-state/nodeA-identity.txt" 2>/dev/null || true)"
+          echo "ID_B=$ID_B ID_A=$ID_A"
+          if [ -z "$ID_B" ] || [ "$ID_B" != "$ID_A" ]; then
+            echo "identity mismatch: B=$ID_B A=$ID_A"; docker logs nodeB | tail -80; exit 1
+          fi
+          echo "IDENTITY_RESTORED_OK $ID_B"
+          docker exec nodeB sh -c 'test -s /var/lib/mysterium-node/layer1/cfc_state-node-02.bin && echo CFC_STATE_RESTORED_OK $(wc -c < /var/lib/mysterium-node/layer1/cfc_state-node-02.bin)'
+
+      - name: Stop nodeB and keep final bundle
+        run: |
+          docker stop -t 25 nodeB
+          docker logs nodeB 2>&1 | tail -30
+          docker rm nodeB || true
+          ls -l "$RUNNER_TEMP/b-state"
+          head -c 30 "$RUNNER_TEMP/b-state/state-bundle.age" | grep -q "age-encryption.org"
+          echo "NODE_B_STATE_BUNDLE bytes=$(wc -c < "$RUNNER_TEMP/b-state/state-bundle.age")"
+          cp "$RUNNER_TEMP/b-state/state-bundle.age" "$RUNNER_TEMP/state-bundle.age"
+
+      - name: Live dialectica-node Pole + (iroh 1.7, gen 1 -> 2, bwd_feedback, stale reject)
+        run: |
+          python3 matrix/layer1/scripts/pole_plus.py \
+            --bridge "$RUNNER_TEMP/l1/layer1-bridge" \
+            --wasm "$RUNNER_TEMP/granule/cfc_granule.wasm" \
+            --gen 1 --text "swarm-live-flight-gen1" \
+            --endpoint-d "matrix-swarm-endpoint-${GITHUB_RUN_ID}" \
+            --endpoint-file "$RUNNER_TEMP/minus-endpoint.json" \
+            --result "$RUNNER_TEMP/plus-result.json" \
+            --plus-result-d "matrix-swarm-plus-${GITHUB_RUN_ID}"
+          cat "$RUNNER_TEMP/plus-result.json"
+
+      - name: RLNC over the transferred state-bundle.age (k=8, loss=30)
+        run: |
+          "$RUNNER_TEMP/l1/layer1-bridge" --op rlnc --file "$RUNNER_TEMP/state-bundle.age" \
+            --k 8 --loss 30 > "$RUNNER_TEMP/rlnc.json" || true
+          cat "$RUNNER_TEMP/rlnc.json"
+
+      - name: Upload pole-b results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pole-b-result
+          path: |
+            ${{ runner.temp }}/plus-result.json
+            ${{ runner.temp }}/rlnc.json
+          if-no-files-found: warn
+
+  golem-live:
+    name: golem-live (yagna in cloud, free tGLM, external provider agreement)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install yagna requestor CLI (v0.18.2)
+        run: |
+          mkdir -p "$RUNNER_TEMP/yagna"
+          curl -fsSL -o "$RUNNER_TEMP/yagna/golem-requestor-linux-v0.18.2.tar.gz" \
+            "https://github.com/golemfactory/yagna/releases/download/v0.18.2/golem-requestor-linux-v0.18.2.tar.gz"
+          tar -xzf "$RUNNER_TEMP/yagna/golem-requestor-linux-v0.18.2.tar.gz" -C "$RUNNER_TEMP/yagna"
+          YAGNA_BIN="$(find "$RUNNER_TEMP/yagna" -type f -name yagna | head -1)"
+          chmod +x "$YAGNA_BIN"
+          echo "YAGNA_BIN=$YAGNA_BIN" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/yagna" >> "$GITHUB_PATH"
+          "$YAGNA_BIN" --version
+          python3 -m pip install --quiet yapapi || true
+          python3 -c 'import yapapi; print("yapapi", yapapi.__version__)' || true
+
+      - name: Start yagna service (headless, log to runner temp)
+        run: |
+          mkdir -p "$HOME/.local/share/yagna"
+          nohup "$YAGNA_BIN" service run > "$RUNNER_TEMP/yagna/service.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/yagna/service.pid"
+          for i in $(seq 1 60); do
+            if "$YAGNA_BIN" id show >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          "$YAGNA_BIN" id show --json | tee "$RUNNER_TEMP/yagna/id.json" || "$YAGNA_BIN" id show
+          ls -l "$HOME/.local/share/yagna" || true
+
+      - name: Live Golem task (payment fund, external provider, agreement_id)
+        run: |
+          set +e
+          python3 matrix/layer1/scripts/golem_live_task.py \
+            --yagna "$YAGNA_BIN" \
+            --log "$HOME/.local/share/yagna/yagna.log" \
+            --out "$RUNNER_TEMP/yagna/golem-report.json"
+          RC=$?
+          echo "GOLEM_TASK_EXIT=$RC"
+          set -e
+          echo "=== yagna service log tail ==="
+          tail -40 "$RUNNER_TEMP/yagna/service.log" || true
+          test -s "$RUNNER_TEMP/yagna/golem-report.json"
+
+      - name: Upload Golem report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golem-live-report
+          path: |
+            ${{ runner.temp }}/yagna/golem-report.json
+            ${{ runner.temp }}/yagna/id.json
+          if-no-files-found: warn
+
+      - name: Stop yagna service
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/yagna/service.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/yagna/service.pid")" 2>/dev/null || true
+          fi

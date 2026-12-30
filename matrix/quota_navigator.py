@@ -95,6 +95,33 @@ QUOTA_TARGET = {
 }
 
 
+DEFAULT_GRANULE_URL = "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
+
+# Free crypto contour quotas that seed-pole links into every serial run.
+FREE_CONTOUR_KINDS = ("arweave", "nostr", "iroh", "workerd_celld")
+FREE_CONTOUR_LIMITS = {
+    "arweave": {"limit": 100.0, "unit": "writes_per_day"},
+    "nostr": {"limit": 8.0, "unit": "publish_slots"},
+    "iroh": {"limit": 16.0, "unit": "gossip_topics"},
+    "workerd_celld": {"limit": 100000.0, "unit": "requests_per_day"},
+}
+FREE_CONTOUR_YIELD = {"arweave": 0.25, "nostr": 0.55, "iroh": 0.85, "workerd_celld": 0.40}
+FREE_CONTOUR_CLEANLINESS = {"arweave": 0.95, "nostr": 0.90, "iroh": 0.90, "workerd_celld": 0.85}
+FREE_CONTOUR_TARGET = {
+    "arweave": "arweave:turbo",
+    "nostr": "nostr:relay",
+    "iroh": "iroh:gossip",
+    "workerd_celld": "workerd:local",
+}
+# Automatic spill: when usage of the current free quota is above 95 %.
+SPILL_THRESHOLD = 0.95
+FREE_SEED_ORDER = (
+    "p2p_swarm", "golem_provider", "oracle_free", "akash", "phala_cvm",
+    "cloudflare_do", "arweave", "nostr", "iroh", "workerd_celld",
+    "arweave_turbo", "icp_canister", "skale_sfuel",
+)
+
+
 class QuotaPool:
     """One quota: remaining / limit / metadata, headroom in 0..1."""
 
@@ -147,6 +174,29 @@ def default_navigator(env=None) -> "QuotaNavigator":
                  runtime=env.get("GOLEM_RUNTIME", "wasmtime"),
                  payout="0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
                  collateral=False)
+    return nav
+
+
+def free_quota_navigator(env=None) -> "QuotaNavigator":
+    """default_navigator + current free crypto contour quotas (Arweave, Nostr,
+    Iroh, workerd/celld).  Keeps the 9 legacy rows of default_navigator intact."""
+    env = env if env is not None else os.environ
+    nav = default_navigator(env)
+    nav.register("arweave", float(env.get("ARWEAVE_WRITES_LEFT", 100)),
+                 FREE_CONTOUR_LIMITS["arweave"]["limit"],
+                 arweave_url=DEFAULT_GRANULE_URL, gateway_live=True)
+    nav.register("nostr", float(env.get("NOSTR_PUBLISH_LEFT", 8)),
+                 FREE_CONTOUR_LIMITS["nostr"]["limit"],
+                 relays=env.get("NOSTR_RELAYS", "wss://nos.lol,wss://primal.net,wss://offchain.pub"))
+    nav.register("iroh", float(env.get("IROH_TOPICS_LEFT", 16)),
+                 FREE_CONTOUR_LIMITS["iroh"]["limit"],
+                 preset="N0", quic_udp=True)
+    nav.register("workerd_celld", float(env.get("WORKERD_REQUESTS_LEFT", 100000)),
+                 FREE_CONTOUR_LIMITS["workerd_celld"]["limit"],
+                 runtime="workerd", canister="celld")
+    current = env.get("QUOTA_CURRENT", "p2p_swarm")
+    if current in nav.pools:
+        nav.current = current
     return nav
 
 
@@ -365,10 +415,120 @@ class QuotaNavigator:
             self.register(kind, remaining, limit, **meta) if limit else None
         return len(rows)
 
+    # ----- free quota serial linking + automatic spill at >95 % usage -----
+    def usage(self, kind: str) -> float:
+        """Used fraction of one quota (1.0 = no headroom left)."""
+        if kind not in self.pools:
+            return 0.0
+        return round(1.0 - self.pools[kind].headroom, 6)
+
+    def spill_needed(self, kind: str = None, threshold: float = SPILL_THRESHOLD) -> bool:
+        kind = kind or self.current
+        if not kind or kind not in self.pools:
+            return False
+        pool = self.pools[kind]
+        if pool.remaining <= 0.0:
+            return True
+        return (1.0 - pool.headroom) > float(threshold)
+
+    def _free_order(self, start: str = None) -> list:
+        order = list(FREE_SEED_ORDER)
+        order.extend(k for k in self.pools if k not in order)
+        start = start or self.current
+        if start and start in order:
+            order.remove(start)
+            order.insert(0, start)
+        return [k for k in order if k in self.pools]
+
+    def _target_of(self, kind: str) -> str:
+        return QUOTA_TARGET.get(kind, FREE_CONTOUR_TARGET.get(kind, f"{kind}:auto"))
+
+    def spill_plan(self, current: str = None, threshold: float = SPILL_THRESHOLD,
+                   exclude=()) -> dict:
+        """Automatic spill: move the series to the next active free quota and
+        carry state-bundle.age + cfc_state.bin + myst.db."""
+        current = current or self.current
+        exclude = set(exclude or ())
+        pressure = self.usage(current) if current else 0.0
+        if not self.spill_needed(current, threshold):
+            return {"spill": False, "from": current, "quota_pressure": pressure,
+                    "headroom": round(self.headroom(current), 6) if current else 0.0,
+                    "reason": "quota_headroom_ok"}
+        for kind in self._free_order(current):
+            if kind == current or kind in exclude:
+                continue
+            pool = self.pools.get(kind)
+            if not pool or not pool.active:
+                continue
+            if (1.0 - pool.headroom) > float(threshold):
+                continue
+            return {"spill": True, "from": current, "to": kind,
+                    "target": self._target_of(kind),
+                    "score": self.score(kind),
+                    "quota_pressure": pressure,
+                    "headroom_from": round(self.headroom(current), 6) if current else 0.0,
+                    "headroom_to": round(pool.headroom, 6),
+                    "carry": list(CARRY_FILES),
+                    "transport": list(CARRY_TRANSPORT),
+                    "state": {"state_bundle": "state-bundle.age", "cfc_state": "cfc_state.bin",
+                              "myst_db": "myst.db"},
+                    "reason": "quota_pressure_over_threshold"}
+        return {"spill": False, "from": current, "quota_pressure": pressure,
+                "reason": "no_free_quota_candidate"}
+
+    def serial_seed_plan(self, children, start: str = None,
+                         threshold: float = SPILL_THRESHOLD) -> dict:
+        """Link every child of a serial seed to its own active free quota.
+        When the current quota is over the threshold, the series spills to the
+        next free quota and carries cfc_state.bin + myst.db + state-bundle.age."""
+        children = list(children or [])
+        order = self._free_order(start)
+        usable = [k for k in order
+                  if self.pools[k].active and (1.0 - self.pools[k].headroom) <= float(threshold)]
+        if not usable:
+            usable = [k for k in order if self.pools[k].remaining > 0.0] or order[:1]
+        plan = []
+        prev = None
+        for index, child in enumerate(children):
+            quota = usable[index % len(usable)] if usable else (start or self.current)
+            pressure = self.usage(quota)
+            spill = None
+            if prev is not None and prev != quota:
+                spill = {
+                    "spill": True, "from": prev, "to": quota,
+                    "pressure_from": self.usage(prev),
+                    "reason": ("quota_pressure_over_threshold"
+                               if self.spill_needed(prev, threshold)
+                               else "serial_quota_linking"),
+                    "carry": list(CARRY_FILES),
+                    "transport": list(CARRY_TRANSPORT),
+                    "state": {"state_bundle": "state-bundle.age",
+                              "cfc_state": "cfc_state.bin", "myst_db": "myst.db"},
+                }
+            plan.append({
+                "index": index, "child": child, "quota": quota,
+                "target": self._target_of(quota),
+                "pressure": pressure,
+                "headroom": round(self.headroom(quota), 6),
+                "spill": spill,
+                "carry": list(CARRY_FILES),
+                "transport": list(CARRY_TRANSPORT),
+                "state": {"state_bundle": "state-bundle.age",
+                          "cfc_state": "cfc_state.bin", "myst_db": "myst.db"},
+            })
+            prev = quota
+        return {"serial": True, "start": start or self.current,
+                "threshold": float(threshold), "children": children,
+                "quotas": [item["quota"] for item in plan],
+                "plan": plan, "carry": list(CARRY_FILES),
+                "transport": list(CARRY_TRANSPORT)}
+
     def snapshot(self) -> dict:
         return {"current": self.current,
                 "quota_pressure": round(self.quota_pressure(), 6),
-                "pools": {k: p.to_dict() for k, p in self.pools.items()}}
+                "pools": {k: p.to_dict() for k, p in self.pools.items()},
+                "free_contour": list(FREE_CONTOUR_KINDS),
+                "spill_threshold": SPILL_THRESHOLD}
 
 
 if __name__ == "__main__":
