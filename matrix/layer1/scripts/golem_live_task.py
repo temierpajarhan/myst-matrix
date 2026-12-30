@@ -199,6 +199,8 @@ def main() -> int:
         record("app_key_create", created)
         key = parse_key(created["stdout"])
     report["app_key"] = key
+    if key:
+        os.environ.setdefault("YAGNA_APPKEY", key)
     if not key:
         report["errors"].append("no yagna app key")
 
@@ -227,6 +229,8 @@ def main() -> int:
                 seen.add(net)
                 try:
                     report["network"] = net
+                    os.environ["YA_PAYMENT_NETWORK"] = net
+                    os.environ["YA_PAYMENT_DRIVER"] = "erc20"
                     report["task"] = asyncio.run(yapapi_run(args.budget, net))
                     report["errors"] = [e for e in report["errors"] if not e.startswith("yapapi")]
                     break
