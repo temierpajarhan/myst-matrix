@@ -1,0 +1,5 @@
+run.lock
+snapshots/
+runner.log
+last_sensor.json
+STOP

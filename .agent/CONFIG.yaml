@@ -1,0 +1,36 @@
+mode: daemon_persistent
+working_branch: agent/autoloop
+explore_ratio: 0.30
+max_files_per_t1_iter: 4
+verify_timeout_sec: 180
+stagnation_tier2_after: 3
+stagnation_tier3_after: 5
+isolate_subgoal_after: 8
+same_error_limit: 2
+reanchor_every: 5
+retro_every: 5
+compact_every: 10
+daemon:
+  tick_interval_active_sec: 30
+  tick_interval_idle_sec: 900
+  idle_backoff_max_sec: 3600
+  max_iters_per_hour: 12
+  max_consecutive_reverts_before_cooldown: 4
+  cooldown_minutes: 30
+  daily_autonomy_cap: 30
+budgets:
+  memory_max_lines: 200
+  digest_max_lines: 40
+  backlog_min_todo: 3
+  journal_tail_lines: 20
+forbidden_paths:
+  - ".env"
+  - ".env.*"
+  - "*.pem"
+  - "*.key"
+  - "secrets/"
+  - ".agent/MANDATE.md"
+  - ".agent/EVAL.lock"
+  - ".agent/PROTECTED.list"
+  - ".agent/run.lock"
+  - ".agent/snapshots/"

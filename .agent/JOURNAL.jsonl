@@ -1,0 +1,2 @@
+{"iter":0,"ts":"2026-12-30T18:58:00Z","priority":"P0","tier":"T0","hyp":"BASELINE","files":[],"metric":93,"delta":0,"exit":1,"verdict":"BASELINE","lesson":"2 quota tests stale after registry expansion"}
+{"iter":1,"ts":"2026-12-30T19:00:00Z","priority":"P0","tier":"T1","hyp":"H001","files":["matrix/quota_navigator.py"],"metric":95,"delta":2,"exit":0,"verdict":"KEEP","lesson":"optional GPU pools are opt-in; tests pass"}

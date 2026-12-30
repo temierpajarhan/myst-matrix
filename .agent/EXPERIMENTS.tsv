@@ -1,0 +1,3 @@
+iter	ts	parent_ref	ref	priority	tier	mode	hyp_id	metric	delta_best	gate_status	verdict	summary
+0	BASELINE	base	base	P0	T0	BASELINE	BASELINE	93	0	PASS	BASELINE	initial unittest 93/95
+1	2026-12-30T19:00:00Z	base	iter1	P0	T1	EXPLOIT	H001	95	2	PASS	KEEP	aligned optional GPU pools with tests

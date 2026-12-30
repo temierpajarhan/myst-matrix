@@ -193,12 +193,18 @@ def default_navigator(env=None) -> "QuotaNavigator":
                  runtime=env.get("GOLEM_RUNTIME", "wasmtime"),
                  payout="0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
                  collateral=False)
-    nav.register("nosana", float(env.get("NOSANA_GPU_HOURS", 100)),
-                 DEFAULT_LIMITS["nosana"]["limit"], chain="solana")
-    nav.register("hyperbolic", float(env.get("HYPERBOLIC_GPU_HOURS", 50)),
-                 DEFAULT_LIMITS["hyperbolic"]["limit"])
-    nav.register("io_net", float(env.get("IO_NET_GPU_HOURS", 200)),
-                 DEFAULT_LIMITS["io_net"]["limit"])
+    # Optional GPU-market pools are opt-in: register them only when the
+    # operator provides credentials/quota for them. This keeps the legacy
+    # 9-pool default registry intact for callers without those keys.
+    if env.get("NOSANA_API_KEY"):
+        nav.register("nosana", float(env.get("NOSANA_GPU_HOURS", 100)),
+                     DEFAULT_LIMITS["nosana"]["limit"], chain="solana")
+    if env.get("HYPERBOLIC_API_KEY"):
+        nav.register("hyperbolic", float(env.get("HYPERBOLIC_GPU_HOURS", 50)),
+                     DEFAULT_LIMITS["hyperbolic"]["limit"])
+    if env.get("IO_NET_API_KEY"):
+        nav.register("io_net", float(env.get("IO_NET_GPU_HOURS", 200)),
+                     DEFAULT_LIMITS["io_net"]["limit"])
     return nav
 
 
