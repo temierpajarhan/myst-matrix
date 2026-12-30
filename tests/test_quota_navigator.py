@@ -21,7 +21,8 @@ class TestQuotaNavigator(unittest.TestCase):
     def test_registry_has_all_quota_kinds(self):
         nav = quota_navigator.default_navigator({})
         for kind in ("akash", "oracle_free", "phala_cvm", "cloudflare_do",
-                     "arweave_turbo", "icp_canister", "skale_sfuel", "p2p_swarm"):
+                     "arweave_turbo", "icp_canister", "skale_sfuel", "p2p_swarm",
+                     "golem_provider"):
             self.assertIn(kind, nav.pools)
         self.assertTrue(nav.pool("phala_cvm").meta.get("tdx_attestation"))
         self.assertEqual(nav.pool("arweave_turbo").limit, 100.0)
@@ -47,7 +48,7 @@ class TestQuotaNavigator(unittest.TestCase):
         second = nav.migrate_plan("phala_cvm", threshold=0.30)
         self.assertTrue(second["migrate"])
         self.assertEqual(second["from"], "phala_cvm")
-        self.assertIn(second["to"], ("oracle_free", "p2p_swarm"))
+        self.assertIn(second["to"], ("oracle_free", "p2p_swarm", "golem_provider"))
         self.assertGreater(second["score"], 0.0)
 
     def test_quota_pressure_feeds_cfc_payload(self):
@@ -69,9 +70,9 @@ class TestQuotaNavigator(unittest.TestCase):
             db = os.path.join(tmp, "meta.sqlite")
             out = nav.sync_sqlite(db)
             self.assertTrue(out["ok"])
-            self.assertEqual(out["rows"], 8)
+            self.assertEqual(out["rows"], 9)
             other = quota_navigator.QuotaNavigator()
-            self.assertEqual(other.load_sqlite(db), 8)
+            self.assertEqual(other.load_sqlite(db), 9)
             self.assertIn("akash", other.pools)
 
     def test_phala_compose_mounts_dstack_sock(self):

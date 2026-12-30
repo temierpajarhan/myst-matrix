@@ -26,6 +26,7 @@ QUOTA_KINDS = (
     "icp_canister",
     "skale_sfuel",
     "p2p_swarm",
+    "golem_provider",
 )
 
 # What travels to the next substrate before the old container is closed.
@@ -42,6 +43,7 @@ DEFAULT_LIMITS = {
     "icp_canister": {"limit": 1_000_000_000_000.0, "unit": "cycles"},
     "skale_sfuel": {"limit": 1.0, "unit": "sfuel_anchor"},
     "p2p_swarm": {"limit": 16.0, "unit": "authorized_slots"},
+    "golem_provider": {"limit": 24.0, "unit": "provider_hours"},
 }
 
 # Expected MYST yield of one substrate (normalized 0..1).
@@ -54,6 +56,7 @@ DEFAULT_YIELD = {
     "icp_canister": 0.15,
     "skale_sfuel": 0.10,
     "p2p_swarm": 0.70,
+    "golem_provider": 0.60,
 }
 
 # Cleanliness of the subnet for Myst Quality Oracle (1.0 = clean).
@@ -66,6 +69,7 @@ DEFAULT_CLEANLINESS = {
     "icp_canister": 0.95,
     "skale_sfuel": 0.95,
     "p2p_swarm": 0.80,
+    "golem_provider": 0.95,
 }
 
 # Substrates that can host the full Myst node (key -> flavor).
@@ -78,6 +82,7 @@ SUBSTRATE_FLAVOR = {
     "icp_canister": "IrohRelay",
     "skale_sfuel": "IrohRelay",
     "p2p_swarm": "IrohRelay",
+    "golem_provider": "GolemProvider",
 }
 
 # Target mapping for the orchestrator driver of each quota kind.
@@ -86,6 +91,7 @@ QUOTA_TARGET = {
     "oracle_free": "oracle:main",
     "phala_cvm": "phala:cvm",
     "p2p_swarm": "docker:local",
+    "golem_provider": "golem:provider",
 }
 
 
@@ -137,6 +143,10 @@ def default_navigator(env=None) -> "QuotaNavigator":
                  DEFAULT_LIMITS["icp_canister"]["limit"])
     nav.register("skale_sfuel", 1.0, 1.0)
     nav.register("p2p_swarm", float(env.get("P2P_FREE_SLOTS", 3)), 16.0)
+    nav.register("golem_provider", float(env.get("GOLEM_QUOTA_HOURS", 4)), 24.0,
+                 runtime=env.get("GOLEM_RUNTIME", "wasmtime"),
+                 payout="0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+                 collateral=False)
     return nav
 
 
@@ -289,6 +299,30 @@ class QuotaNavigator:
                 "phala_cvm": "cvm_stop",
             }.get(current, "stop")
         return plan
+
+    # ----- compute overflow (GolemProvider / Ocean Phase 2) -----
+    def quota_for_golem(self, has_unique_ip: bool = True, has_net_admin: bool = True,
+                        cpu_free_cores: float = 0.0, ram_free_mb: float = 0.0,
+                        has_kvm: bool = False) -> dict:
+        """Without unique IP / NET_ADMIN but with spare CPU/RAM the active
+        quota goes to GolemProvider (wasmtime when no /dev/kvm, else VM)."""
+        headroom = self.headroom("golem_provider")
+        runtime = "vm" if has_kvm else "wasmtime"
+        if headroom <= 0.0 or cpu_free_cores < 1.0 or ram_free_mb < 2048.0:
+            return {"provider": None, "runtime": runtime, "headroom": round(headroom, 6),
+                    "reason": "no_spare_capacity_or_quota"}
+        if not (has_unique_ip and has_net_admin):
+            provider = "GolemProvider"
+        elif cpu_free_cores >= 2.0 and ram_free_mb >= 4096.0:
+            provider = "OceanPhase2"
+        else:
+            return {"provider": None, "runtime": runtime, "headroom": round(headroom, 6),
+                    "reason": "myst_slot_keeps_quota"}
+        return {"provider": provider, "runtime": runtime,
+                "headroom": round(headroom, 6),
+                "score": self.score("golem_provider"),
+                "payout": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+                "collateral": False}
 
     # ----- MetaActor SQLite mirror -----
     def sync_sqlite(self, path: str) -> dict:

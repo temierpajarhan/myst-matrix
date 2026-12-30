@@ -91,6 +91,7 @@ jobs:
           python3 tests/test_crypto_ocean.py -v
           python3 tests/test_tactical_mutations.py -v
           python3 tests/test_quota_navigator.py -v
+          python3 tests/test_edge_density_golem.py -v
 
       - name: QuotaNavigator + Myst reward profile + treasury smoke (CI log markers)
         run: |
@@ -119,6 +120,28 @@ jobs:
           status = treasury.reinvest_plan(treasury.net_profit(12.5, 4.0)["net_profit_usd"])
           print("TREASURY_OK", f"net_profit=8.5", f"reinvest={status['reinvest_budget_usd']}",
                 f"max_pct={status['max_reinvest_pct']}", f"dry_run={status['dry_run']}")
+          import probe as probe_mod
+          matrix = probe_mod.address_matrix()
+          print("AUTONAT_V2_OK", f"ipv4_udp={matrix['ipv4_udp']}",
+                f"ipv4_tcp443={matrix['ipv4_tcp443']}", f"ipv6_direct={matrix['ipv6_direct']}",
+                f"ws_http3_443={matrix['ws_http3_443']}", f"has_kvm={matrix['has_kvm']}",
+                f"preferred_control={matrix['preferred_control']}")
+          switch = orchestrator.EdgeDensitySwitch()
+          switch.register("fullcone", "198.51.100.1", quality=1.0, cleanliness=1.0, capacity_mbps=100.0)
+          switch.register("split-mtu1280", "198.51.100.2", quality=1.0, cleanliness=0.5,
+                         capacity_mbps=100.0, mtu="1280", protocol="vless")
+          switch.register("dirty-shadow", "198.51.100.3", quality=1.0, cleanliness=0.0, capacity_mbps=100.0)
+          density = switch.allocate(150.0)
+          alloc = [(a["name"], a["share"], a["density_mbps"]) for a in density["allocations"]]
+          print("EDGE_DENSITY_OK", f"core_bound_to_ip={density['core_bound_to_ip']}",
+                f"active_sockets={density['active_sockets']}", f"allocations={alloc}")
+          nav2 = quota_navigator.default_navigator({"GOLEM_QUOTA_HOURS": "4"})
+          golem = nav2.quota_for_golem(False, False, cpu_free_cores=2.0, ram_free_mb=4096.0,
+                                       has_kvm=False)
+          print("GOLEM_PROVIDER_OK", f"provider={golem['provider']}",
+                f"runtime={golem['runtime']}", f"payout={golem['payout']}",
+                f"collateral={golem['collateral']}",
+                f"glm_net={treasury.net_profit(10.0, 4.0, glm_usd=1.5)['net_profit_usd']}")
           PY
 
   e2e:

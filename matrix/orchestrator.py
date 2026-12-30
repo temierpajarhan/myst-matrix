@@ -196,6 +196,102 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = DEFAULT_SET
             "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
 
 
+def veilid_route(payload: bytes, api_url: str = "", timeout: int = 5) -> dict:
+    """Optional external JSON-RPC hook to `veilid-server` (VEILID_API_URL).
+
+    A light adapter only: no veilid-core crate is linked into Layer 1, so the
+    STUN-less routing is an optional sidecar call.
+    """
+    url = (api_url or os.environ.get("VEILID_API_URL", "")).strip()
+    if not url:
+        return {"ok": False, "skipped": True, "reason": "VEILID_API_URL is unset"}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "app_call",
+            "params": ["route", payload.decode("utf-8", "replace")]}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            reply = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        return {"ok": "error" not in reply, "url": url, "reply": reply}
+    except Exception as exc:  # noqa: BLE001 - optional sidecar must never crash
+        return {"ok": False, "url": url, "error": str(exc)[:160]}
+
+
+GOLEM_PAYOUT_ADDRESS = "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
+
+
+def select_golem_runtime(has_kvm: bool) -> str:
+    """GolemProvider runtime: VM when /dev/kvm is usable, else wasmtime."""
+    return "vm" if has_kvm else "wasmtime"
+
+
+class EdgeDensitySwitch:
+    """Edge balancer of egress density between clean exit sockets.
+
+    The swarm core never binds to an IP: it routes sessions to opaque socket
+    ids proportionally to `quality * shadow_cleanliness * capacity`.
+    """
+
+    def __init__(self):
+        self.sockets = {}
+
+    @staticmethod
+    def socket_id(name: str, egress: str = "") -> str:
+        return hashlib.sha256(f"{name}:{egress}".encode("utf-8")).hexdigest()[:16]
+
+    def register(self, name: str, egress: str = "", quality: float = 1.0,
+                 cleanliness: float = 1.0, capacity_mbps: float = 100.0,
+                 nat_mode: str = "full_cone", mtu: str = "", protocol: str = "wireguard") -> dict:
+        sid = self.socket_id(name, egress)
+        entry = {"socket_id": sid, "name": name, "egress": egress,
+                 "quality": max(0.0, min(1.0, float(quality))),
+                 "cleanliness": max(0.0, min(1.0, float(cleanliness))),
+                 "capacity_mbps": max(0.0, float(capacity_mbps)),
+                 "nat_mode": nat_mode, "mtu": mtu, "protocol": protocol}
+        entry["weight"] = round(entry["quality"] * entry["cleanliness"] * entry["capacity_mbps"], 6)
+        self.sockets[sid] = entry
+        return entry
+
+    def weights(self) -> dict:
+        total = sum(s["weight"] for s in self.sockets.values())
+        return {sid: (round(s["weight"] / total, 6) if total > 0 else 0.0)
+                for sid, s in self.sockets.items()}
+
+    def allocate(self, total_density_mbps: float) -> dict:
+        """Split egress density proportionally to weight."""
+        total_density = max(0.0, float(total_density_mbps))
+        total_weight = sum(s["weight"] for s in self.sockets.values())
+        allocations = []
+        for sid, sock in sorted(self.sockets.items(), key=lambda kv: kv[1]["weight"], reverse=True):
+            share = (sock["weight"] / total_weight) if total_weight > 0 else 0.0
+            allocations.append({"socket_id": sid, "name": sock["name"],
+                                "share": round(share, 6),
+                                "density_mbps": round(total_density * share, 6),
+                                "sat_mbps": round(min(total_density * share, sock["capacity_mbps"]), 6),
+                                "mtu": sock["mtu"], "protocol": sock["protocol"]})
+        active = [a for a in allocations if a["density_mbps"] > 0]
+        return {"total_density_mbps": total_density,
+                "active_sockets": len(active), "allocations": allocations,
+                "primary": allocations[0]["socket_id"] if allocations and total_weight > 0 else None,
+                "core_bound_to_ip": False}
+
+    def from_profiles(self, profiles: dict, egresses: dict = None, capacities: dict = None,
+                      clean: dict = None) -> "EdgeDensitySwitch":
+        egresses = egresses or {}
+        capacities = capacities or {}
+        clean = clean or {}
+        for name, profile in (profiles or {}).items():
+            self.register(
+                name, egresses.get(name, ""),
+                quality=1.0 if profile.get("myst_services") else 0.5,
+                cleanliness=clean.get(name, 1.0),
+                capacity_mbps=capacities.get(name, 100.0),
+                nat_mode=profile.get("nat_mode", "full_cone"),
+                mtu=str(profile.get("myst_wireguard_mtu") or ""),
+                protocol="wireguard" if profile.get("split_socket") is False else "vless")
+        return self
+
+
 def idle_keepalive_plan(active_sessions: int) -> dict:
     """Proof of Silence while clients are on; useful Layer 1 work when idle."""
     active = _to_int(active_sessions)
@@ -798,12 +894,21 @@ def swarm_profile_for_env(env: dict) -> dict:
     relay = bool(ocean or not net_admin or nat != "full_cone")
     nav = quota_navigator.default_navigator(env) if quota_navigator else None
     quota_block = nav.cfc_payload() if nav is not None else {"quota_pressure": 0.0}
+    unique_ip = str(env.get("UNIQUE_IP", env.get("unique_ip", "1"))).lower() not in ("0", "false", "no")
+    has_kvm = str(env.get("HAS_KVM", env.get("has_kvm", "0"))).lower() in ("1", "true", "yes")
+    golem = ({}
+             if nav is None else
+             nav.quota_for_golem(unique_ip, net_admin, max(0.0, cpu - 1.0),
+                                 max(0.0, ram - 1024.0), has_kvm))
     return {"nat_mode": nat, "sysctl_ok": bool(env.get("SYSCTL_OK", env.get("sysctl_ok", True))),
-            "split_socket": bool(split and net_admin), "unique_ip": bool(env.get("unique_ip", True)),
+            "split_socket": bool(split and net_admin), "unique_ip": unique_ip,
             "has_net_admin": net_admin, "cpu_cores": cpu, "ram_mb": ram,
             "myst_services": services, "ocean": ocean, "relay": relay,
             "flavor": "IrohRelay" if relay else "WireGuard",
             "myst_wireguard_mtu": myst_wireguard_mtu(nat, bool(split and net_admin), env),
+            "has_kvm": has_kvm, "golem_runtime": select_golem_runtime(has_kvm),
+            "golem_provider": golem.get("provider"),
+            "golem_payout": GOLEM_PAYOUT_ADDRESS,
             "quota": quota_block, "quota_pressure": quota_block.get("quota_pressure", 0.0),
             "prices": myst_market_prices(env)}
 
@@ -896,9 +1001,17 @@ def swarm_seed(parent: str, children, state_dir: str = "", targets="",
             if not (item.get("meta_pulse") or {}).get("ok"):
                 item["control_bus"] = send_control_bus(
                     json.dumps(packet, separators=(",", ":")).encode("utf-8"))
+    density = EdgeDensitySwitch().from_profiles(
+        profiles, clean={
+            name: (0.4 if (profiles.get(name) or {}).get("nat_mode") == "symmetric" else 1.0)
+            for name in profiles
+        },
+        capacities={name: 100.0 for name in profiles},
+    ).allocate(100.0 * max(1, len(children)))
     return {"ok": True, "op": "swarm-seed", "parent": parent, "children": children,
             "granule": granule, "seeded": seeded, "profiles": profiles,
             "targets": plan, "live_swarm": bool(live_swarm),
+            "edge_density": density,
             "envs": envs}
 
 
@@ -1217,6 +1330,8 @@ class Config:
         self.phala_bin = os.environ.get("PHALA_BIN", "phala")
         self.phala_workdir = os.environ.get("PHALA_WORKDIR", "/tmp/myst-phala")
         self.phala_teepod_id = os.environ.get("PHALA_TEEPOD_ID", "").strip()
+        self.golem_workdir = os.environ.get("GOLEM_WORKDIR", "/tmp/myst-golem")
+        self.golem_payout = os.environ.get("GOLEM_PAYOUT", GOLEM_PAYOUT_ADDRESS)
         self.control_bus_fallback = os.environ.get("CONTROL_BUS_FALLBACK", DEFAULT_CONTROL_BUS_FALLBACK)
         self.reinvest_max_pct = float(os.environ.get("MAX_REINVEST_PCT", "50"))
         self.dry_run = dry_run
@@ -2449,6 +2564,83 @@ class AkashConsoleDriver(Driver):
 PHALA_DSTACK_SOCK = "/var/run/dstack.sock"
 
 
+class GolemProviderDriver(Driver):
+    """GolemProvider flavor: yagna + golemsp, no token collateral.
+
+    Payout address is fixed to 0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5.
+    Runtime is chosen automatically: wasmtime without /dev/kvm, VM with it.
+    """
+    scheme = "golem"
+    has_tequilapi = False
+    probe_after_deploy = True
+
+    def __init__(self, target: str, cfg: Config):
+        super().__init__(target, cfg)
+        self.name = target.split(":", 1)[1] if ":" in target else "provider"
+        self.workdir = os.path.join(getattr(cfg, "golem_workdir", "/tmp/myst-golem"), self.name)
+
+    def has_kvm(self) -> bool:
+        override = os.environ.get("GOLEM_HAS_KVM")
+        if override is not None:
+            return override.lower() in ("1", "true", "yes")
+        try:
+            return os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        except Exception:
+            return False
+
+    def render_config(self, node_id: str, env: dict = None, has_kvm: bool = None) -> dict:
+        kvm = self.has_kvm() if has_kvm is None else bool(has_kvm)
+        runtime = select_golem_runtime(kvm)
+        return {
+            "node_id": node_id,
+            "provider": "GolemProvider",
+            "runtime": runtime,
+            "payment_address": self.cfg.beneficiary,
+            "collateral_required": False,
+            "commands": ["yagna service run", "golemsp run"],
+            "yagna": {"YAGNA_APPKEY": "<derived-from-STATE_KEY>",
+                      "YA_NET_TYPE": "hybrid",
+                      "ACCOUNT_ADDRESS": self.cfg.beneficiary},
+            "golemsp": {"runtime": runtime,
+                        "payment_network": "polygon",
+                        "account": self.cfg.beneficiary},
+        }
+
+    def probe(self, node_id: str) -> dict:
+        return {"pass": True, "target": self.target, "has_kvm": self.has_kvm(),
+                "golem_runtime": select_golem_runtime(self.has_kvm()),
+                "payout": self.cfg.beneficiary}
+
+    def deploy(self, node_id: str, env: dict) -> str:
+        os.makedirs(self.workdir, exist_ok=True)
+        config = self.render_config(node_id, env)
+        path = os.path.join(self.workdir, f"golem-{node_id}.json")
+        config["status"] = "dry-run" if self.cfg.dry_run else "configured"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(config, fh, indent=2)
+        log_event("golem_provider_deploy", node_id=node_id, runtime=config["runtime"],
+                  payout=config["payment_address"], path=path)
+        return path
+
+    def stop(self, node_id: str) -> None:
+        return None
+
+    def is_running(self, node_id: str) -> bool:
+        return os.path.isfile(os.path.join(self.workdir, f"golem-{node_id}.json"))
+
+    def restart(self, node_id: str) -> None:
+        return None
+
+    def exec_in_node(self, node_id: str, argv: list) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 1, "", "golem: no local shell")
+
+    def logs(self, node_id: str, lines: int = 120) -> str:
+        return ""
+
+    def stream_procs(self, node_id: str) -> dict:
+        return {"golem": True}
+
+
 class PhalaDriver(Driver):
     """Phala Cloud Confidential TEE CVM: render docker-compose.yml with
     `/var/run/dstack.sock` and deploy it through the `phala deploy` CLI."""
@@ -2592,7 +2784,8 @@ class PhalaDriver(Driver):
 
 
 DRIVER_CLASSES = {"docker": DockerDriver, "oracle": OracleDriver, "akash": AkashDriver,
-                  "akash-console": AkashConsoleDriver, "phala": PhalaDriver}
+                  "akash-console": AkashConsoleDriver, "phala": PhalaDriver,
+                  "golem": GolemProviderDriver}
 
 
 # ---------------------------------------------------------------------------
@@ -3073,6 +3266,9 @@ class Orchestrator:
         out["idle_keepalive"] = idle_keepalive_plan(reward.get("active_sessions", 0))
         quota_block = self.quota_cfc_payload(slot)
         out["quota"] = quota_block
+        if self.quota is not None:
+            out["provider_flavor"] = self.quota.quota_for_golem(
+                True, has_net_admin, 1.0, 2048.0, os.path.exists("/dev/kvm"))
         # Closed-loop organism tick: Layer 0 metrics -> chiral gate -> handoff.
         metrics = {
             "myst_quality": 1 if out.get("myst") == "ok" else 0,

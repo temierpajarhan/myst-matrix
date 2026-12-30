@@ -224,6 +224,62 @@ def ip_info() -> dict:
     return out
 
 
+def has_kvm() -> bool:
+    """True when /dev/kvm exists and is usable (Golem VM runtime)."""
+    import os as _os
+    path = _os.environ.get("KVM_DEVICE", "/dev/kvm")
+    try:
+        return _os.path.exists(path) and _os.access(path, _os.R_OK | _os.W_OK)
+    except Exception:
+        return False
+
+
+def ipv6_direct(host: str = "2606:4700:4700::1111", port: int = 443,
+                timeout: float = TIMEOUT) -> bool:
+    """Direct IPv6 reachability check (no STUN)."""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def ws_http3_443(host: str = "cloudflare-quic.com", port: int = 443,
+                 timeout: float = TIMEOUT) -> bool:
+    """WebSocket/HTTP3 :443 reachability (control-bus fallback transport)."""
+    return tcp_ping(host, port, timeout)
+
+
+def address_matrix(ipv4_host: str = "stun.l.google.com", ipv4_port: int = 19302,
+                   tcp_host: str = "1.1.1.1", tcp_port: int = 443,
+                   v6_host: str = "2606:4700:4700::1111", ws_host: str = "cloudflare-quic.com",
+                   timeout: float = TIMEOUT) -> dict:
+    """AutoNAT v2 style per-address / per-protocol availability matrix.
+
+    One closed UDP path never kills the node: ipv4_tcp443, ipv6_direct and
+    ws_http3_443 are probed independently and can carry the control bus.
+    """
+    ipv4_udp = bool(stun_binding(ipv4_host, ipv4_port, timeout))
+    ipv4_tcp443 = bool(tcp_ping(tcp_host, tcp_port, timeout))
+    v6 = bool(ipv6_direct(v6_host, 443, timeout))
+    ws = bool(ws_http3_443(ws_host, 443, timeout))
+    kvm = has_kvm()
+    return {
+        "ipv4_udp": ipv4_udp,
+        "ipv4_tcp443": ipv4_tcp443,
+        "ipv6_direct": v6,
+        "ws_http3_443": ws,
+        "has_kvm": kvm,
+        "has_any_control_path": bool(ipv4_udp or ipv4_tcp443 or v6 or ws),
+        "preferred_control": ("iroh-udp" if ipv4_udp else
+                              "masque-ws-443" if (ws or ipv4_tcp443) else
+                              "ipv6-direct" if v6 else "none"),
+    }
+
+
 def host_resources() -> dict:
     """Real host resources: cpu_cores, ram_mb, has_net_admin, ip_type, public_ip."""
     import os as _os
@@ -268,6 +324,8 @@ def host_resources() -> dict:
         "public_ip": info.get("ip"),
         "isp": info.get("isp"),
         "org": info.get("org"),
+        "has_kvm": has_kvm(),
+        "has_dev_kvm": has_kvm(),
     }
 
 
@@ -327,7 +385,10 @@ def main() -> int:
         rpc_ok = rpc_detail is not None
     ocean_ok = ocean_health()
     resources = host_resources()
+    matrix = address_matrix()
     result = {
+        "address_matrix": matrix,
+        "has_kvm": matrix["has_kvm"],
         "ip": info,
         "nat": nat,
         "nat_type": nat.get("nat_type"),
@@ -347,7 +408,8 @@ def main() -> int:
         "ocean_ok": ocean_ok,
         "ocean_health_url": OCEAN_HEALTH_URL,
         "ts": datetime.datetime.utcnow().isoformat() + "Z",
-        "pass": bool(udp_ok and nats_ok and rpc_ok),
+        # AutoNAT v2: one closed UDP path never kills the node.
+        "pass": bool(matrix["has_any_control_path"] and nats_ok and rpc_ok),
     }
     print(json.dumps(result))
     return 0 if result["pass"] else 1

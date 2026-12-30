@@ -61,6 +61,15 @@ echo "# relay use this :443 gateway (MetaActor / Cloudflare / Nostr bridge)."
 echo "#   wss://${REMOTE_IP}:443/control    (WebSocket over TLS)"
 echo "#   https://${REMOTE_IP}:443/control  (HTTP/3 MASQUE-compatible gateway)"
 echo "# CONTROL_BUS_FALLBACK=wss://${REMOTE_IP}:443/control,https://${REMOTE_IP}:443/control"
+echo "# VEILID_API_URL=http://127.0.0.1:5959/jsonrpc  (optional STUN-less route hook)"
+
+echo
+echo "# --- EdgeDensitySwitch: weighted egress density (core never bound to an IP) ---"
+echo "# weight(socket) = quality * shadow_cleanliness * capacity_mbps"
+echo "# Full-Cone socket  : quality=1.0, cleanliness=1.0, capacity=100 -> weight 100"
+echo "# Split-Socket MTU1280: quality=1.0, cleanliness=0.6, capacity=80  -> weight 48"
+echo "# VLESS :443 socket : quality=1.0, cleanliness=0.8, capacity=60  -> weight 48"
+echo "# Sessions are routed by opaque socket_id; no core rule pins an egress IP."
 
 if [ "${1:-}" = "--apply" ]; then
   echo "apply not implemented in dry generator; run the printed commands as root" >&2

@@ -160,6 +160,14 @@ def main() -> int:
             check(bool(granular.get("transport_failover")),
                   f"{name}: transport failover ready for blocked path",
                   granular.get("transport_failover"))
+            interference = tick.get("interference") or {}
+            check(interference.get("nu_polarity") == 1
+                  and interference.get("nubar_polarity") == -1,
+                  f"{name}: counter-interference nu(+1) <> nubar(-1)", interference)
+            check(interference.get("mode") in ("RESONANT", "PROOF_OF_SILENCE")
+                  and bool(interference.get("composite")),
+                  f"{name}: interference picked {interference.get('mode')} / {interference.get('composite')}",
+                  interference.get("composite"))
 
     if failures:
         print(f"SWARM_SEED FAILED: {len(failures)} check(s)", file=sys.stderr)
@@ -173,6 +181,9 @@ def main() -> int:
     pressures = {name: (prof or {}).get("quota_pressure") for name, prof in (out.get("profiles") or {}).items()}
     print("SWARM_SEED_QUOTA_PRESSURE_OK", f"quota_pressure={pressures}",
           "Symmetric-MTU=1280 GranularShadow=ASN+region+protocol", flush=True)
+    print("SWARM_SEED_INTERFERENCE_OK",
+          "nu_polarity=+1 nubar_polarity=-1 mode=RESONANT/PROOF_OF_SILENCE",
+          "composite=selected flavor=selected", flush=True)
     return 0
 
 

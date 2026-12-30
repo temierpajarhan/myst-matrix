@@ -316,6 +316,44 @@ impl FlavorOscillator {
         best
     }
 
+    /// Compute-overflow flavor: when the host has no unique IP / NET_ADMIN
+    /// (or merely spare CPU/RAM), unused quota goes to GolemProvider or
+    /// Ocean Phase 2 instead of staying idle.
+    pub fn compute_overflow(
+        &mut self,
+        unique_ip: bool,
+        has_net_admin: bool,
+        cpu_free_cores: f32,
+        ram_free_mb: f32,
+    ) -> Option<&'static str> {
+        let out = if !(unique_ip && has_net_admin) && cpu_free_cores >= 1.0 && ram_free_mb >= 2048.0 {
+            Some("GolemProvider")
+        } else if unique_ip && has_net_admin && cpu_free_cores >= 2.0 && ram_free_mb >= 4096.0 {
+            Some("OceanPhase2")
+        } else {
+            None
+        };
+        if let Some(provider) = out {
+            // Shift flavor weight toward ComputeReagent (index 3).
+            let boost = if provider == "GolemProvider" { 0.35 } else { 0.2 };
+            self.flavors[3] = (self.flavors[3] + boost).min(0.8);
+            let total: f32 = self.flavors.iter().sum();
+            if total > 0.0 {
+                for value in self.flavors.iter_mut() {
+                    *value /= total;
+                }
+            }
+            let mut best = 0usize;
+            for index in 1..5 {
+                if self.flavors[index] > self.flavors[best] {
+                    best = index;
+                }
+            }
+            self.active = best;
+        }
+        out
+    }
+
     /// Returns true if the pcd_digest invariant holds (flavor change does not
     /// alter the digest).
     pub fn pcd_invariant_holds(&self) -> bool {

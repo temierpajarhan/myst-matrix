@@ -17,8 +17,8 @@ use anyhow::{anyhow, Context, Result};
 use cfc_granule::runner::GranuleSession;
 use cfc_granule::{observe, AsalNovelty, Decision, DgmArchive, FlavorOscillator, MiniFlowLenia};
 use qfhr_probe::ShadowMemory;
-use epoch_crypto::{blind_grant, state_pcd_digest, RevocationRegistry, SlotAuthority};
-use qfhr_probe::{ChiralCommutator, DemandF, QFhrr4, SupplyW};
+use epoch_crypto::{blind_grant, reversible_distill, state_pcd_digest, RevocationRegistry, SlotAuthority};
+use qfhr_probe::{BeamOutcome, ChiralCommutator, DemandF, QFhrr4, SupplyW};
 use serde_json::{json, Value};
 use swarm_gossip::{Emit, Envelope, SilencePolicy};
 
@@ -80,6 +80,7 @@ pub struct RewardState {
     pub active_sessions: u32,
     pub connect_fail_rate: f32,
     pub quota_pressure: f32,
+    pub quota_known: bool,
     pub has_data: bool,
 }
 
@@ -102,6 +103,7 @@ impl RewardState {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32,
             quota_pressure: json_f32(value, "quota_pressure", 0.0),
+            quota_known: value.get("quota_pressure").is_some(),
             has_data,
         }
     }
@@ -422,11 +424,41 @@ impl Organism {
         let has_net_admin = metrics.quality() > 0 && metrics.values[1] > 0;
         let rtt_jitter = metrics.values[3] as f32;
         let active_flavor = self.flavor_oscillator.rotate(1.0, rtt_jitter, has_net_admin, true);
+        let overflow_provider = self.flavor_oscillator.compute_overflow(
+            self.supply.unique_ip,
+            self.supply.has_net_admin,
+            (self.supply.cpu_cores - 1.0).max(0.0),
+            (self.supply.ram_mb - 1024.0).max(0.0),
+        );
         // ShadowMemory: check if current config is blocked (failed before).
         let qf = QFhrr4::new(256);
         let current_config = qf.from_seed(&format!("config:gen{}:quality{}", self.gen, metrics.quality()));
         let shadow_blocked = self.shadow_memory.blocks(&current_config, 0.5);
         let shadow_penalty = self.shadow_memory.resonance(&current_config).max(chosen.shadow_penalty);
+
+        // Counter-propagating interference nu(+1) <> nubar(-1).
+        // nu = Supply beam, nubar = Demand + ShadowMemory + Biscuit distilled
+        // with polarity -1 via reversible_distill.
+        let nu = self.supply.phases(&qf);
+        let nubar_seed = format!(
+            "demand+shadow+biscuit:gen={}:bundles={}:biscuit={}",
+            self.gen,
+            self.shadow_memory.bundles(),
+            self.node_id
+        );
+        let distilled_neg = reversible_distill::poly_distill_polar(
+            nubar_seed.as_bytes(),
+            self.node_id.as_bytes(),
+            reversible_distill::POLARITY_NEG,
+        );
+        let nubar = qf.from_seed_bytes(&distilled_neg);
+        let beam: BeamOutcome = qfhr_probe::interfere(
+            &nu,
+            &nubar,
+            &self.shadow_memory,
+            self.reward.quota_pressure,
+            self.reward.quota_known,
+        );
 
         // Real :4050 reward metrics update DgmArchive and ShadowMemory.
         let reward = self.reward;
@@ -476,7 +508,11 @@ impl Organism {
             casimir,
             auth,
         };
-        let emit = self.policy.decide(feed_mismatch, gate.opened(), false);
+        let emit = if beam.silent() {
+            Emit::StaySilent
+        } else {
+            self.policy.decide(feed_mismatch, gate.opened(), false)
+        };
 
         let mut out = json!({
             "ok": true,
@@ -498,8 +534,20 @@ impl Organism {
             "envelope_bytes": wire_len(&message, &token),
             "committed": hex(&self.committed),
             "active_flavor": active_flavor,
+            "provider_flavor": overflow_provider,
             "shadow_penalty": round3(shadow_penalty),
             "quota_pressure": reward.quota_pressure,
+            "interference": {
+                "nu_polarity": 1,
+                "nubar_polarity": -1,
+                "overlap": beam.overlap,
+                "constructive": beam.constructive,
+                "suppressed_by_shadow": beam.suppressed_by_shadow,
+                "quota_insufficient": beam.quota_insufficient,
+                "mode": beam.mode.clone(),
+                "composite": beam.composite.clone(),
+                "flavor": beam.flavor.clone(),
+            },
             "shadow_granular": {
                 "asn": self.path.asn,
                 "region": self.path.region,
@@ -538,7 +586,7 @@ impl Organism {
             },
         });
 
-        if !gate.opened() {
+        if !gate.opened() || beam.silent() {
             // ShadowMemory: record failed config for future blocking.
             if anomaly {
                 self.shadow_memory.bundle_fail(&current_config);
@@ -546,7 +594,13 @@ impl Organism {
                     &self.path.asn, &self.path.region, &self.path.protocol);
             }
             self.predicted = observed;
-            let mode = if anomaly { "INHIBITED" } else { "SILENCE" };
+            let mode = if beam.silent() {
+                "PROOF_OF_SILENCE"
+            } else if anomaly {
+                "INHIBITED"
+            } else {
+                "SILENCE"
+            };
             out["mode"] = json!(mode);
             out["active_flavor"] = json!(active_flavor);
             out["shadow_penalty"] = json!(round3(shadow_penalty));
@@ -936,6 +990,27 @@ mod tests {
         assert_eq!(out["emit"], json!(false));
         assert_eq!(out["gen"], json!(1));
         assert_eq!(out["gate"]["opened"], json!(false));
+    }
+
+    #[test]
+    fn counter_interference_in_swarm_tick() {
+        // Known low QuotaPressure -> destructive interference -> PROOF_OF_SILENCE.
+        let starved = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.0}"#;
+        let out = swarm_tick(starved, node_id(), 1_000, None, None).unwrap();
+        assert_eq!(out["mode"], json!("PROOF_OF_SILENCE"));
+        assert_eq!(out["emit"], json!(false));
+        assert_eq!(out["interference"]["nu_polarity"], json!(1));
+        assert_eq!(out["interference"]["nubar_polarity"], json!(-1));
+        assert_eq!(out["interference"]["quota_insufficient"], json!(true));
+        assert_eq!(out["interference"]["mode"], json!("PROOF_OF_SILENCE"));
+        // Enough quota -> constructive resonance picks a composite profile.
+        let healthy = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.6,"nat_mode":"full_cone","cpu_cores":2.0,"ram_mb":4096.0,"unique_ip":false}"#;
+        let out2 = swarm_tick(healthy, "node-02", 1_000, None, None).unwrap();
+        assert_eq!(out2["interference"]["mode"], json!("RESONANT"));
+        assert_eq!(out2["interference"]["constructive"], json!(true));
+        assert!(!out2["interference"]["composite"].as_str().unwrap().is_empty());
+        // No unique IP but spare CPU/RAM -> quota flows to GolemProvider.
+        assert_eq!(out2["provider_flavor"], json!("GolemProvider"));
     }
 
     #[tokio::test]

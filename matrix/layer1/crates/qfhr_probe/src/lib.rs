@@ -223,6 +223,14 @@ impl QFhrr4 {
         current
     }
 
+    /// Antipodal (inverse-phase) beam: `p -> (-p) mod 16`.
+    pub fn antipode(&self, vector: &[u8]) -> Vec<u8> {
+        vector
+            .iter()
+            .map(|p| (PHASES - (p & PHASE_MASK)) & PHASE_MASK)
+            .collect()
+    }
+
     /// Circular mean of the phases (superposition).
     pub fn bundle(&self, vectors: &[&[u8]]) -> Vec<u8> {
         if vectors.is_empty() {
@@ -334,6 +342,83 @@ impl ShadowMemory {
 
     pub fn blocks_path(&self, asn: &str, region: &str, protocol: &str, threshold: f32) -> bool {
         self.resonance_path(asn, region, protocol) >= threshold
+    }
+}
+
+/// Minimal `QuotaPressure` that still lets a constructive resonance happen.
+pub const QUOTA_MIN_PRESSURE: f32 = 0.05;
+/// ShadowMemory resonance above which the capability beam is annihilated.
+pub const SHADOW_BLOCK_RESONANCE: f32 = 0.3;
+
+/// Outcome of the counter-propagating interference `nu(+1) <> nubar(-1)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeamOutcome {
+    /// Spectral overlap of `nu` with the antipode of `nubar` (0..=1).
+    pub overlap: f32,
+    /// True when the beams add constructively and pick a composite profile.
+    pub constructive: bool,
+    /// `nu` resonates with a failed path in ShadowMemory.
+    pub suppressed_by_shadow: bool,
+    /// QuotaPressure is known and below [`QUOTA_MIN_PRESSURE`].
+    pub quota_insufficient: bool,
+    /// `PROOF_OF_SILENCE` on destructive interference, `RESONANT` otherwise.
+    pub mode: String,
+    /// Composite protocol chosen by the constructive resonance.
+    pub composite: String,
+    /// Flavor that goes with the composite protocol.
+    pub flavor: String,
+}
+
+impl BeamOutcome {
+    pub fn silent(&self) -> bool {
+        self.mode == "PROOF_OF_SILENCE"
+    }
+}
+
+/// Counter-propagating interference of the capability beam `nu` (Supply,
+/// polarity `+1`) and the inverse beam `nubar` (Demand + ShadowMemory +
+/// Biscuit, polarity `-1`).
+///
+/// Destructive interference (shadow match or not enough QuotaPressure) falls
+/// back to `PROOF_OF_SILENCE`; constructive interference chooses a composite
+/// protocol + flavor.
+pub fn interfere(
+    nu: &[u8],
+    nubar: &[u8],
+    shadow: &ShadowMemory,
+    quota_pressure: f32,
+    quota_known: bool,
+) -> BeamOutcome {
+    let qf = &shadow.qf;
+    let anti = qf.antipode(nubar);
+    let overlap = ((qf.similarity(nu, &anti) + 1.0) * 0.5).clamp(0.0, 1.0);
+    let suppressed_by_shadow = shadow.blocks(nu, SHADOW_BLOCK_RESONANCE)
+        || shadow.resonance(nu) >= SHADOW_BLOCK_RESONANCE;
+    let quota_insufficient = quota_known && quota_pressure < QUOTA_MIN_PRESSURE;
+    let constructive = !suppressed_by_shadow && !quota_insufficient && overlap >= 0.35;
+    let (composite, flavor) = if constructive {
+        if overlap >= 0.75 {
+            ("FullCone-5services", "WireGuard")
+        } else {
+            ("SplitSocket-MTU1280", "IrohRelay")
+        }
+    } else if quota_insufficient {
+        ("Safe-TCP-scraping", "GolemProvider")
+    } else {
+        ("Safe-TCP-scraping", "IrohRelay")
+    };
+    BeamOutcome {
+        overlap: round3(overlap),
+        constructive,
+        suppressed_by_shadow,
+        quota_insufficient,
+        mode: if constructive {
+            "RESONANT".to_string()
+        } else {
+            "PROOF_OF_SILENCE".to_string()
+        },
+        composite: composite.to_string(),
+        flavor: flavor.to_string(),
     }
 }
 
@@ -710,6 +795,32 @@ mod tests {
         assert!(hosting_choice.ocean);
         assert!(hosting_choice.relay);
         assert_eq!(hosting_choice.flavor, "IrohRelay");
+    }
+
+    #[test]
+    fn counter_interference_resonates_and_suppresses() {
+        let mut shadow = ShadowMemory::new(DEFAULT_DIM);
+        let qf = QFhrr4::new(DEFAULT_DIM);
+        let nu = qf.from_seed("capability:full_cone:5services");
+        let demand = qf.from_seed("demand:wireguard+dvpn+scraping");
+        let nubar = qf.antipode(&demand);
+        // Clean shadow, enough quota, antipodal beams -> constructive resonance.
+        let resonant = interfere(&nu, &nubar, &shadow, 0.6, true);
+        assert!(resonant.constructive, "antipodal beams must resonate: {resonant:?}");
+        assert!(!resonant.silent());
+        assert!(!resonant.composite.is_empty());
+        assert!(resonant.overlap > 0.9);
+        // Known low QuotaPressure -> destructive interference -> PROOF_OF_SILENCE.
+        let starved = interfere(&nu, &nubar, &shadow, 0.0, true);
+        assert!(starved.quota_insufficient);
+        assert!(starved.silent());
+        assert_eq!(starved.flavor, "GolemProvider");
+        // ShadowMemory match -> destructive interference -> PROOF_OF_SILENCE.
+        shadow.bundle_fail(&nu);
+        let blocked = interfere(&nu, &nubar, &shadow, 0.6, true);
+        assert!(blocked.suppressed_by_shadow);
+        assert!(blocked.silent());
+        assert!(!blocked.constructive);
     }
 
     #[test]

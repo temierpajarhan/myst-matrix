@@ -57,14 +57,17 @@ def read_polygon_balance(address: str = BENEFICIARY, rpc_url: str = "",
 
 
 def net_profit(earned_myst_usd: float, host_rent_usd: float = 0.0,
-               myst_price_usd: float = None) -> dict:
-    """net_profit = earned_myst_usd - host_rent_usd."""
+               myst_price_usd: float = None, glm_usd: float = 0.0) -> dict:
+    """net_profit = earned_myst_usd + glm_usd - host_rent_usd."""
     if myst_price_usd is not None:
         earned_myst_usd = _to_float(earned_myst_usd) * _to_float(myst_price_usd)
     earned = _to_float(earned_myst_usd)
+    glm = max(0.0, _to_float(glm_usd))
     rent = _to_float(host_rent_usd)
-    profit = earned - rent
-    return {"earned_myst_usd": round(earned, 6), "host_rent_usd": round(rent, 6),
+    profit = earned + glm - rent
+    return {"earned_myst_usd": round(earned, 6),
+            "golem_glm_usd": round(glm, 6),
+            "host_rent_usd": round(rent, 6),
             "net_profit_usd": round(profit, 6),
             "profitable": profit > 0.0}
 
@@ -108,13 +111,13 @@ def reinvest_plan(profit_usd: float, max_reinvest_pct_value: float = None,
 
 def treasury_status(rpc_url: str = "", earned_myst: float = 0.0,
                     host_rent_usd: float = 0.0, myst_price_usd: float = None,
-                    dry_run: bool = True, env=None) -> dict:
+                    dry_run: bool = True, env=None, glm_usd: float = 0.0) -> dict:
     balance = {"ok": False, "error": "not_read"}
     try:
         balance = read_polygon_balance(rpc_url=rpc_url)
     except Exception as exc:  # noqa: BLE001 - treasury must not crash the loop
         balance = {"ok": False, "error": str(exc)[:200]}
-    profit = net_profit(earned_myst, host_rent_usd, myst_price_usd)
+    profit = net_profit(earned_myst, host_rent_usd, myst_price_usd, glm_usd=glm_usd)
     plan = reinvest_plan(profit["net_profit_usd"], dry_run=dry_run, env=env)
     return {"ok": True, "balance": balance, "profit": profit, "plan": plan}
 
@@ -126,10 +129,13 @@ def main() -> int:
     ap.add_argument("--earned-myst", type=float, default=_to_float(os.environ.get("EARNED_MYST_USD", 0)))
     ap.add_argument("--myst-price", type=float, default=None)
     ap.add_argument("--host-rent-usd", type=float, default=_to_float(os.environ.get("HOST_RENT_USD", 0)))
+    ap.add_argument("--glm-usd", type=float, default=_to_float(os.environ.get("GOLEM_GLM_USD", 0)),
+                    help="GolemProvider GLM income in USD")
     ap.add_argument("--execute", action="store_true", help="disable dry-run (still needs MAX_REINVEST_PCT)")
     args = ap.parse_args()
     status = treasury_status(args.rpc, args.earned_myst, args.host_rent_usd,
-                             args.myst_price, dry_run=not args.execute)
+                             args.myst_price, dry_run=not args.execute,
+                             glm_usd=args.glm_usd)
     print(json.dumps(status, indent=2))
     return 0
 
