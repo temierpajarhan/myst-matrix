@@ -59,3 +59,12 @@ matrix/deploy-*.yaml
 # --- Local agent state ---
 .freebuff/
 .cloud-attachments/
+
+# --- Local self-hosted forge (secrets + data) ---
+forgejo/
+# --- Radicle embedded repo (managed separately) ---
+radicle/myst-node-seed/
+
+# --- Wrangler local state ---
+.wrangler/
+matrix/meta-actor/.wrangler/

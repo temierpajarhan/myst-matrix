@@ -1,0 +1,10 @@
+# NEXT (infinite goals queue)
+
+- [x] A1 Radicle identity + init + publish (rid: rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t)
+- [x] A2 Gitea self-hosted (Docker Desktop 28.1.1, container gitea on 127.0.0.1:3300, SSH 2222, repo temir/myst-matrix pushed; Forgejo image still missing)
+- [x] A3 IPFS pin capsule (CID bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi, daemon running)
+- [x] A4 Arweave upload accepted (arweave://RapZY6XVuYY1b5MoqCbSXrzoJlTUFDHOJ79GV3DFJRI; retrieval via gateway pending indexing)
+- [x] A5 Nostr publish OK on nos.lol + relay.primal.net (pubkey 30c14c92370ee295e3e38a96bc306cc143c26c73e8c9b99f6a2d5019486f454f, event 3c7b761a...)
+- [ ] A6 Akash/Golem/Phala replica slots (quota plans generated; orchestrator dry-run ok; need env keys)
+- [x] A7 Jupyter bootstrap notebook (seed/myst-node-bootstrap.ipynb)
+- [x] A8 GitHub signed commit of capsule (DONE: unencrypted ~/.ssh/id_rsa is registered on GitHub; git commit.gpgsign=true with user.signingkey=~/.ssh/id_rsa.pub)

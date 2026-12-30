@@ -1,0 +1,186 @@
+{
+  "threshold": 0.5,
+  "children": [
+    "replica-01",
+    "replica-02"
+  ],
+  "quotas": [
+    "oracle_free",
+    "phala_cvm"
+  ],
+  "plan": [
+    {
+      "index": 0,
+      "child": "replica-01",
+      "quota": "oracle_free",
+      "target": "oracle:main",
+      "pressure": 0.21875,
+      "headroom": 0.78125,
+      "spill": null,
+      "carry": [
+        "state-bundle.age",
+        "cfc_state.bin",
+        "myst.db"
+      ],
+      "transport": [
+        "umbral-pre",
+        "rlnc",
+        "iroh"
+      ],
+      "state": {
+        "state_bundle": "state-bundle.age",
+        "cfc_state": "cfc_state.bin",
+        "myst_db": "myst.db"
+      }
+    },
+    {
+      "index": 1,
+      "child": "replica-02",
+      "quota": "phala_cvm",
+      "target": "phala:cvm",
+      "pressure": 0.0,
+      "headroom": 1.0,
+      "spill": {
+        "spill": true,
+        "from": "oracle_free",
+        "to": "phala_cvm",
+        "pressure_from": 0.21875,
+        "reason": "serial_quota_linking",
+        "carry": [
+          "state-bundle.age",
+          "cfc_state.bin",
+          "myst.db"
+        ],
+        "transport": [
+          "umbral-pre",
+          "rlnc",
+          "iroh"
+        ],
+        "state": {
+          "state_bundle": "state-bundle.age",
+          "cfc_state": "cfc_state.bin",
+          "myst_db": "myst.db"
+        }
+      },
+      "carry": [
+        "state-bundle.age",
+        "cfc_state.bin",
+        "myst.db"
+      ],
+      "transport": [
+        "umbral-pre",
+        "rlnc",
+        "iroh"
+      ],
+      "state": {
+        "state_bundle": "state-bundle.age",
+        "cfc_state": "cfc_state.bin",
+        "myst_db": "myst.db"
+      }
+    }
+  ],
+  "snapshot": {
+    "current": null,
+    "quota_pressure": 0.166667,
+    "pools": {
+      "akash": {
+        "kind": "akash",
+        "remaining": 21600.0,
+        "limit": 86400.0,
+        "unit": "trial_seconds",
+        "headroom": 0.25,
+        "active": true,
+        "meta": {}
+      },
+      "oracle_free": {
+        "kind": "oracle_free",
+        "remaining": 8000.0,
+        "limit": 10240.0,
+        "unit": "traffic_gib_per_month",
+        "headroom": 0.78125,
+        "active": true,
+        "meta": {
+          "busy_pct_7d": 35.0
+        }
+      },
+      "phala_cvm": {
+        "kind": "phala_cvm",
+        "remaining": 20.0,
+        "limit": 20.0,
+        "unit": "trial_credits_usd",
+        "headroom": 1.0,
+        "active": true,
+        "meta": {
+          "tdx_attestation": true
+        }
+      },
+      "cloudflare_do": {
+        "kind": "cloudflare_do",
+        "remaining": 100000.0,
+        "limit": 100000.0,
+        "unit": "requests_per_day",
+        "headroom": 1.0,
+        "active": true,
+        "meta": {
+          "hibernation": true
+        }
+      },
+      "arweave_turbo": {
+        "kind": "arweave_turbo",
+        "remaining": 100.0,
+        "limit": 100.0,
+        "unit": "kib_per_chunk",
+        "headroom": 1.0,
+        "active": true,
+        "meta": {}
+      },
+      "icp_canister": {
+        "kind": "icp_canister",
+        "remaining": 500000000000.0,
+        "limit": 1000000000000.0,
+        "unit": "cycles",
+        "headroom": 0.5,
+        "active": true,
+        "meta": {}
+      },
+      "skale_sfuel": {
+        "kind": "skale_sfuel",
+        "remaining": 1.0,
+        "limit": 1.0,
+        "unit": "sfuel_anchor",
+        "headroom": 1.0,
+        "active": true,
+        "meta": {}
+      },
+      "p2p_swarm": {
+        "kind": "p2p_swarm",
+        "remaining": 3.0,
+        "limit": 16.0,
+        "unit": "authorized_slots",
+        "headroom": 0.1875,
+        "active": true,
+        "meta": {}
+      },
+      "golem_provider": {
+        "kind": "golem_provider",
+        "remaining": 4.0,
+        "limit": 24.0,
+        "unit": "provider_hours",
+        "headroom": 0.166667,
+        "active": true,
+        "meta": {
+          "runtime": "wasmtime",
+          "payout": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+          "collateral": false
+        }
+      }
+    },
+    "free_contour": [
+      "arweave",
+      "nostr",
+      "iroh",
+      "workerd_celld"
+    ],
+    "spill_threshold": 0.95
+  }
+}

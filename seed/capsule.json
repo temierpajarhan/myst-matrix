@@ -1,0 +1,15 @@
+{
+  "schema": "myst-node-seed-capsule/v1",
+  "node_identity": "0x6b26f9ed814d678f00cb4d62155978e04c538820",
+  "node_version": "v1.43.8",
+  "beneficiary": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+  "chain": "Polygon",
+  "token": "MYST",
+  "services": ["scraping", "data_transfer", "dvpn", "wireguard", "monitoring"],
+  "node_ui": "http://127.0.0.1:4449",
+  "tequilapi": "http://127.0.0.1:4050",
+  "region": "UA residential",
+  "launcher": "2.2.7/macos",
+  "created": "2026-12-30",
+  "secrets": "NONE - template only"
+}

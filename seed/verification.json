@@ -1,0 +1,45 @@
+{
+  "checked_at": "2026-12-30T17:54:48.771Z",
+  "all_ok": true,
+  "results": {
+    "myst_nodeui": {
+      "ok": true,
+      "status": 200
+    },
+    "myst_process": {
+      "ok": true
+    },
+    "radicle_node": {
+      "ok": true
+    },
+    "radicle_repo": {
+      "ok": true,
+      "rid": "rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t"
+    },
+    "ipfs_daemon": {
+      "ok": true
+    },
+    "ipfs_gateway": {
+      "ok": true,
+      "cid": "bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi",
+      "via": "http://127.0.0.1:8080/ipfs/bafkreiazmbhgkakpilf3q7vja6kw3jwr2qwzeaifcqsa53gakvwtmfibhi"
+    },
+    "arweave_gateway": {
+      "ok": true,
+      "tx": "RapZY6XVuYY1b5MoqCbSXrzoJlTUFDHOJ79GV3DFJRI"
+    },
+    "nostr_event": {
+      "ok": true,
+      "event_id": "2eb497a1fb2ff29757db44699436575e8e98408f7bd92237b34e321f62f67697",
+      "info": "found"
+    },
+    "blossom": {
+      "ok": true,
+      "url": "https://blossom.primal.net/19604e65014f42cbb87ea907956da6d1d42d92010514240eecc0556d3615013a.json"
+    },
+    "ipns": {
+      "ok": true,
+      "name": "/ipns/12D3KooWBn9i7x7AcEju7zQcFXXjvTT3jHqy9Hgf4zkZBeae3sK6"
+    }
+  }
+}

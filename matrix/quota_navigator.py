@@ -27,6 +27,9 @@ QUOTA_KINDS = (
     "skale_sfuel",
     "p2p_swarm",
     "golem_provider",
+    "nosana",
+    "hyperbolic",
+    "io_net",
 )
 
 # What travels to the next substrate before the old container is closed.
@@ -44,6 +47,9 @@ DEFAULT_LIMITS = {
     "skale_sfuel": {"limit": 1.0, "unit": "sfuel_anchor"},
     "p2p_swarm": {"limit": 16.0, "unit": "authorized_slots"},
     "golem_provider": {"limit": 24.0, "unit": "provider_hours"},
+    "nosana": {"limit": 100.0, "unit": "gpu_hours"},
+    "hyperbolic": {"limit": 50.0, "unit": "gpu_hours"},
+    "io_net": {"limit": 200.0, "unit": "gpu_hours"},
 }
 
 # Expected MYST yield of one substrate (normalized 0..1).
@@ -57,6 +63,9 @@ DEFAULT_YIELD = {
     "skale_sfuel": 0.10,
     "p2p_swarm": 0.70,
     "golem_provider": 0.60,
+    "nosana": 0.75,
+    "hyperbolic": 0.80,
+    "io_net": 0.70,
 }
 
 # Cleanliness of the subnet for Myst Quality Oracle (1.0 = clean).
@@ -70,6 +79,9 @@ DEFAULT_CLEANLINESS = {
     "skale_sfuel": 0.95,
     "p2p_swarm": 0.80,
     "golem_provider": 0.95,
+    "nosana": 0.88,
+    "hyperbolic": 0.85,
+    "io_net": 0.82,
 }
 
 # Substrates that can host the full Myst node (key -> flavor).
@@ -92,26 +104,33 @@ QUOTA_TARGET = {
     "phala_cvm": "phala:cvm",
     "p2p_swarm": "docker:local",
     "golem_provider": "golem:provider",
+    "nosana": "nosana:solana",
+    "hyperbolic": "hyperbolic:api",
+    "io_net": "io_net:cluster",
 }
 
 
 DEFAULT_GRANULE_URL = "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
 
 # Free crypto contour quotas that seed-pole links into every serial run.
-FREE_CONTOUR_KINDS = ("arweave", "nostr", "iroh", "workerd_celld")
+FREE_CONTOUR_KINDS = ("arweave", "nostr", "iroh", "workerd_celld", "blossom", "ipns")
 FREE_CONTOUR_LIMITS = {
     "arweave": {"limit": 100.0, "unit": "writes_per_day"},
     "nostr": {"limit": 8.0, "unit": "publish_slots"},
     "iroh": {"limit": 16.0, "unit": "gossip_topics"},
     "workerd_celld": {"limit": 100000.0, "unit": "requests_per_day"},
+    "blossom": {"limit": 50.0, "unit": "uploads_per_day"},
+    "ipns": {"limit": 10.0, "unit": "publishes_per_day"},
 }
-FREE_CONTOUR_YIELD = {"arweave": 0.25, "nostr": 0.55, "iroh": 0.85, "workerd_celld": 0.40}
-FREE_CONTOUR_CLEANLINESS = {"arweave": 0.95, "nostr": 0.90, "iroh": 0.90, "workerd_celld": 0.85}
+FREE_CONTOUR_YIELD = {"arweave": 0.25, "nostr": 0.55, "iroh": 0.85, "workerd_celld": 0.40, "blossom": 0.50, "ipns": 0.60}
+FREE_CONTOUR_CLEANLINESS = {"arweave": 0.95, "nostr": 0.90, "iroh": 0.90, "workerd_celld": 0.85, "blossom": 0.90, "ipns": 0.95}
 FREE_CONTOUR_TARGET = {
     "arweave": "arweave:turbo",
     "nostr": "nostr:relay",
     "iroh": "iroh:gossip",
     "workerd_celld": "workerd:local",
+    "blossom": "blossom:primal",
+    "ipns": "ipns:local",
 }
 # Automatic spill: when usage of the current free quota is above 95 %.
 SPILL_THRESHOLD = 0.95
@@ -174,6 +193,12 @@ def default_navigator(env=None) -> "QuotaNavigator":
                  runtime=env.get("GOLEM_RUNTIME", "wasmtime"),
                  payout="0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
                  collateral=False)
+    nav.register("nosana", float(env.get("NOSANA_GPU_HOURS", 100)),
+                 DEFAULT_LIMITS["nosana"]["limit"], chain="solana")
+    nav.register("hyperbolic", float(env.get("HYPERBOLIC_GPU_HOURS", 50)),
+                 DEFAULT_LIMITS["hyperbolic"]["limit"])
+    nav.register("io_net", float(env.get("IO_NET_GPU_HOURS", 200)),
+                 DEFAULT_LIMITS["io_net"]["limit"])
     return nav
 
 

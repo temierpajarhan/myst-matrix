@@ -1,0 +1,17 @@
+{
+  "tick": 22,
+  "radicle": {
+    "identity": true,
+    "identityInfo": "Alias        temir | DID          did:key:z6MkqChzZQfko16u8UYgLzWaZkTnC4qARXPexHty9hpAAYik | Node         running (/Users/temierpajarh/.radicle/node/control.sock) | SSH          running (/private/tmp/com.apple.launchd.VM49t3Rtgu/Listeners) | ├╴Key (hash) SHA256:xnxepQMZFg/+HHuNFgT4uBPekyohRU8g06r7wIosPFg | └╴Key (full) ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ+2LuknhA3rrcG6gEi3yfXdB7d4KQwIZDy+OrhmFZYp",
+    "repoInitialized": true,
+    "rid": "rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t",
+    "nodeRunning": true
+  },
+  "lastTick": "2026-12-30T18:10:28.757Z",
+  "myst": {
+    "process": true,
+    "nodeui": 200,
+    "identity": "0x6b26f9ed814d678f00cb4d62155978e04c538820"
+  },
+  "next": "A6 Akash/Golem/Phala replica slots (quota plans generated; orchestrator dry-run ok; need env keys)"
+}

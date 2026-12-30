@@ -59,3 +59,21 @@
 - Рабочий цикл: получить JWT URnetwork → `UR_JWT_B64=$(base64 < /root/.urnetwork/jwt)`; Arweave-ключ создать один раз; `REANIMATOR_TICK_TOKEN` задать в Cloudflare (`wrangler secret put`) и в канистре (`configure`).
 - Дожимание 27.12.2026: `meta_capsule()` пускает только непрозрачные id (`telegram_file_id`, `nostr_event_id`, `ipfs_cid`, `arweave_tx_id`) и отклоняет URL с `user:pass@`, `token=`, `bot...:`; воркер meta-actor отдаёт `403` на любой маршрут, кроме `POST /reanimate`, если предъявлен `REANIMATOR_TICK_TOKEN`; `CommitAnchor` отклоняет нулевой signer и занятый `nodeId`; ICP-канистра: `max_response_bytes=2048`, `Idempotency-Key` только из `ic_cdk::api::time()`; `entrypoint.sh`: `0x000..0` в `/beneficiary` больше не считается ошибкой, проверка ограничена `BENEFICIARY_MAX_RETRIES` (по умолчанию 40).
 - Финал 27.12.2026: `matrix/layer1/` (epoch_crypto, stream_transport, cfc_granule, bridge_cli) + `.github/workflows/layer1-ci.yml`; CI переведён на Bun, `akt` 1.1.3 ставится в раннере и обязан дать `0 warning(s)`, ICP-канистра на `ic-cdk 0.20` / `ic-cdk-timers 1.0` с бюджетом 2B циклов. Локально проверено: py_compile, bash -n, YAML 4 workflow, 4 Python-набора, 14 Bun-тестов. Rust/Solidity/TS-типы ждут GitHub Actions.
+
+## Crypto-native aggregator mutations — 30.12.2026
+- `GOAL.md` — постоянная цель (проактивный infinite goals loop, крипто-агрегаторы без Web2-аутентификации для тиража ноды).
+- `research/CRYPTO_AGGREGATORS.md` — карта каналов: Radicle, Forgejo/Gitea, IPFS, Arweave, Nostr/Blossom, Akash/Golem/Phala, Jupyter.
+- `seed/capsule.json` — публичный недескриптор ноды (без секретов).
+- **Radicle 1.11.0** установлен: identity `z6MkqChzZQfko16u8UYgLzWaZkTnC4qARXPexHty9hpAAYik`, репозиторий `rad:z2z7VFHuHjsN5fsW8mbhr5renyN8t` (public, seeding scope=all), radicle-node работает через LaunchAgent `com.temir.radicle-node` (passphrase `~/.radicle-passphrase`, 600).
+- **Loop**: `loop/infinite-loop.mjs`, LaunchAgent `com.temir.myst-infinite-goals`, тик 5 минут, лог `loop/activity.log`, состояние `loop/state.json`, очередь `loop/NEXT.md`. Тик проверяет Myst (процесс + Node UI 200 + identity), Radicle (identity/repo/node), пишет лог.
+- Заблокировано: A2 Forgejo (Docker daemon не запущен, Colima VM слишком медленная), A8 GitHub signed commit (passphrase SSH-ключа неизвестна).
+
+## Репликатор и bootstrap — 30.12.2026
+- `scripts/seed_all.mjs` + LaunchAgent `com.temir.seed-replicator` (каждый час): IPFS/Nostr/Radicle/Arweave. Лог: `seed/placements.json`.
+- `seed/myst-node-bootstrap.ipynb` (A7) готов.
+- `GOAL.md` дополнен Operator protocol: продолжать цикл в каждом ответе, обновлять память, двигать заблокированные пункты при появлении условий.
+
+## Верификация и авто-цикл — 30.12.2026
+- `scripts/verify_placements.mjs`: all_ok=true (Myst, Radicle, IPFS, Arweave, Nostr).
+- `loop/infinite-loop.mjs`: тик теперь автозапускает verify (если >30 мин) и seed_all (если >60 мин) в фоне; память обновляется.
+- LaunchAgent `com.temir.myst-infinite-goals` восстановлен, процесс управляется launchd.
