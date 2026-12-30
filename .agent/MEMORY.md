@@ -14,3 +14,7 @@
 
 ## Facts
 - [EV: python3 .agent/verify.py -> exit=0, metric=95/95] All unit tests pass after opt-in GPU pools.
+
+## Dead Ends
+- Internet access is unavailable in this environment (web search, DNS, Akash RPC all fail).
+- New free compute quotas cannot be discovered or deployed until connectivity returns.
