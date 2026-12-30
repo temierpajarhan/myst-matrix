@@ -1,0 +1,13 @@
+{
+  "active": false,
+  "goal": "",
+  "iteration": 0,
+  "max_iterations": 0,
+  "status": "idle",
+  "progress": "",
+  "done_marker": "GOAL_DONE",
+  "verify_cmd": null,
+  "cancelled": false,
+  "_last_output": "",
+  "_repeat_count": 0
+}
