@@ -22,3 +22,4 @@
 ## Infra readiness
 - Installed phala CLI (v1.3.1) and nosana-node (v1.1.122) for future crypto-native deploys.
 - Akash CLI (2.4.1) ready with key temir.
+- Added extra capsule to IPFS: QmR11ELPzvkakZjUnZLJLr4kHyx3myAZCZKrnweFF2YhUb (pinned).
