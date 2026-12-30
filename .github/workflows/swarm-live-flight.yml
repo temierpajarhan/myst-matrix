@@ -230,6 +230,9 @@ jobs:
           docker stop -t 25 nodeA
           docker logs nodeA 2>&1 | tail -40
           docker cp nodeA:/var/lib/mysterium-node/layer1/cfc_state-node-02.bin "$RUNNER_TEMP/state/cfc_state-restored.bin" 2>/dev/null || true
+          # The bundle is pushed by root inside the container (0600); copy it out with docker cp.
+          docker cp nodeA:/state/state-bundle.age "$RUNNER_TEMP/state-bundle.age"
+          mv -f "$RUNNER_TEMP/state-bundle.age" "$RUNNER_TEMP/state/state-bundle.age"
           docker rm nodeA || true
           ls -l "$RUNNER_TEMP/state"
           test -s "$RUNNER_TEMP/state/state-bundle.age"
@@ -401,11 +404,11 @@ jobs:
         run: |
           docker stop -t 25 nodeB
           docker logs nodeB 2>&1 | tail -30
+          docker cp nodeB:/state/state-bundle.age "$RUNNER_TEMP/state-bundle.age"
           docker rm nodeB || true
           ls -l "$RUNNER_TEMP/b-state"
-          head -c 30 "$RUNNER_TEMP/b-state/state-bundle.age" | grep -q "age-encryption.org"
-          echo "NODE_B_STATE_BUNDLE bytes=$(wc -c < "$RUNNER_TEMP/b-state/state-bundle.age")"
-          cp "$RUNNER_TEMP/b-state/state-bundle.age" "$RUNNER_TEMP/state-bundle.age"
+          head -c 30 "$RUNNER_TEMP/state-bundle.age" | grep -q "age-encryption.org"
+          echo "NODE_B_STATE_BUNDLE bytes=$(wc -c < "$RUNNER_TEMP/state-bundle.age")"
 
       - name: Live dialectica-node Pole + (iroh 1.7, gen 1 -> 2, bwd_feedback, stale reject)
         run: |
