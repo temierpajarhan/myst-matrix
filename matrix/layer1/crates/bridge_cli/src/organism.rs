@@ -160,6 +160,7 @@ fn parse_supply_demand(text: &str) -> (SupplyW, DemandF, RewardState, PathKey) {
         safe_exit: json_bool(&value, "safe_exit", false) || json_bool(&value, "myst_safe_exit", false),
         high_jitter: json_bool(&value, "high_jitter", false) || jitter > 50.0 || loss >= 5.0,
         bad_subnets,
+        has_kvm: json_bool(&value, "has_kvm", false),
     };
     let demand = DemandF {
         p2p_wireguard: json_f32(&value, "demand_wireguard", demand_default.p2p_wireguard),
@@ -436,31 +437,12 @@ impl Organism {
         let shadow_blocked = self.shadow_memory.blocks(&current_config, 0.5);
         let shadow_penalty = self.shadow_memory.resonance(&current_config).max(chosen.shadow_penalty);
 
-        // Counter-propagating interference nu(+1) <> nubar(-1).
-        // nu = Supply beam, nubar = Demand + ShadowMemory + Biscuit distilled
-        // with polarity -1 via reversible_distill.
+        // Capability beam nu(+1): real W_supply characteristics.
         let nu = self.supply.phases(&qf);
-        let nubar_seed = format!(
-            "demand+shadow+biscuit:gen={}:bundles={}:biscuit={}",
-            self.gen,
-            self.shadow_memory.bundles(),
-            self.node_id
-        );
-        let distilled_neg = reversible_distill::poly_distill_polar(
-            nubar_seed.as_bytes(),
-            self.node_id.as_bytes(),
-            reversible_distill::POLARITY_NEG,
-        );
-        let nubar = qf.from_seed_bytes(&distilled_neg);
-        let beam: BeamOutcome = qfhr_probe::interfere(
-            &nu,
-            &nubar,
-            &self.shadow_memory,
-            self.reward.quota_pressure,
-            self.reward.quota_known,
-        );
 
         // Real :4050 reward metrics update DgmArchive and ShadowMemory.
+        // Reward failures are folded into ShadowMemory before the interference
+        // so the anti-spectrum can annihilate the same supply beam right away.
         let reward = self.reward;
         let reward_ok = reward.has_data
             && reward.connect_fail_rate < 0.5
@@ -481,9 +463,37 @@ impl Organism {
         let mut reward_shadow_failed = false;
         if reward.has_data && !reward_ok {
             self.shadow_memory.bundle_fail(&current_config);
+            self.shadow_memory.bundle_fail(&nu);
             self.shadow_memory.bundle_fail_path(
                 &self.path.asn, &self.path.region, &self.path.protocol);
             reward_shadow_failed = true;
+        }
+
+        // Inverse beam nubar(-1): real spectrum of F_demand + ShadowMemory +
+        // Biscuit, distilled with polarity -1 via reversible_distill.
+        let demand_vec = self.demand.phases(&qf);
+        let shadow_vec = self.shadow_memory.vector();
+        let biscuit_vec = qf.from_seed(&format!(
+            "biscuit:slot:{}:gen{}", self.node_id, self.gen));
+        let nubar_raw = qf.bundle(&[&demand_vec, &shadow_vec, &biscuit_vec]);
+        let distilled_neg = reversible_distill::poly_distill_polar(
+            &nubar_raw,
+            self.node_id.as_bytes(),
+            reversible_distill::POLARITY_NEG,
+        );
+        let nubar = qf.from_seed_bytes(&distilled_neg);
+        let mut beam: BeamOutcome = qfhr_probe::interfere(
+            &nu,
+            &nubar,
+            &self.shadow_memory,
+            self.reward.quota_pressure,
+            self.reward.quota_known,
+        );
+        if beam.constructive {
+            let (composite, flavor) =
+                qfhr_probe::pick_composite(&self.supply, self.supply.has_kvm, &self.demand);
+            beam.composite = composite;
+            beam.flavor = flavor;
         }
         let granular_blocked = self.shadow_memory.blocks_path(
             &self.path.asn, &self.path.region, &self.path.protocol, 0.5);
@@ -541,6 +551,7 @@ impl Organism {
                 "nu_polarity": 1,
                 "nubar_polarity": -1,
                 "overlap": beam.overlap,
+                "quota_headroom": beam.quota_headroom,
                 "constructive": beam.constructive,
                 "suppressed_by_shadow": beam.suppressed_by_shadow,
                 "quota_insufficient": beam.quota_insufficient,
@@ -994,8 +1005,8 @@ mod tests {
 
     #[test]
     fn counter_interference_in_swarm_tick() {
-        // Known low QuotaPressure -> destructive interference -> PROOF_OF_SILENCE.
-        let starved = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.0}"#;
+        // Known exhausted quota (pressure 0.98 > 0.95) -> PROOF_OF_SILENCE.
+        let starved = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.98}"#;
         let out = swarm_tick(starved, node_id(), 1_000, None, None).unwrap();
         assert_eq!(out["mode"], json!("PROOF_OF_SILENCE"));
         assert_eq!(out["emit"], json!(false));
@@ -1003,14 +1014,31 @@ mod tests {
         assert_eq!(out["interference"]["nubar_polarity"], json!(-1));
         assert_eq!(out["interference"]["quota_insufficient"], json!(true));
         assert_eq!(out["interference"]["mode"], json!("PROOF_OF_SILENCE"));
-        // Enough quota -> constructive resonance picks a composite profile.
-        let healthy = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.6,"nat_mode":"full_cone","cpu_cores":2.0,"ram_mb":4096.0,"unique_ip":false}"#;
-        let out2 = swarm_tick(healthy, "node-02", 1_000, None, None).unwrap();
+        // Fresh quota (pressure 0.0007) + Full-Cone + NET_ADMIN -> Direct-FullCone.
+        let full = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.0007,"nat_mode":"full_cone","unique_ip":true,"has_net_admin":true,"cpu_cores":4.0,"ram_mb":8192.0,"has_kvm":false}"#;
+        let out_full = swarm_tick(full, "node-02", 1_000, None, None).unwrap();
+        assert_eq!(out_full["interference"]["mode"], json!("RESONANT"));
+        assert_eq!(out_full["interference"]["composite"], json!("Direct-FullCone"));
+        assert_eq!(out_full["interference"]["flavor"], json!("MystTraffic"));
+        // Symmetric + NET_ADMIN -> SplitSocket-MTU1280.
+        let symmetric = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.1667,"nat_mode":"symmetric","split_socket":true,"unique_ip":true,"has_net_admin":true,"cpu_cores":4.0,"ram_mb":8192.0}"#;
+        let out_sym = swarm_tick(symmetric, "node-03", 1_000, None, None).unwrap();
+        assert_eq!(out_sym["interference"]["composite"], json!("SplitSocket-MTU1280"));
+        assert_eq!(out_sym["interference"]["flavor"], json!("MystTraffic"));
+        // Hosting 2vCPU without unique IP / NET_ADMIN -> Compute-Mesh + GolemProvider.
+        let hosting = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.0,"nat_mode":"full_cone","cpu_cores":2.0,"ram_mb":4096.0,"unique_ip":false,"has_net_admin":false,"has_kvm":false}"#;
+        let out2 = swarm_tick(hosting, "node-04", 1_000, None, None).unwrap();
         assert_eq!(out2["interference"]["mode"], json!("RESONANT"));
         assert_eq!(out2["interference"]["constructive"], json!(true));
-        assert!(!out2["interference"]["composite"].as_str().unwrap().is_empty());
-        // No unique IP but spare CPU/RAM -> quota flows to GolemProvider.
+        assert_eq!(out2["interference"]["composite"], json!("Compute-Mesh"));
+        assert_eq!(out2["interference"]["flavor"], json!("GolemProvider"));
         assert_eq!(out2["provider_flavor"], json!("GolemProvider"));
+        // Reward failure folds the supply beam into ShadowMemory -> PROOF_OF_SILENCE.
+        let failed = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":86400,"quota_pressure":0.0007,"nat_mode":"full_cone","unique_ip":true,"has_net_admin":true,"cpu_cores":4.0,"ram_mb":8192.0,"earned_myst_per_hour":0.0,"active_sessions":0,"connect_fail_rate":1.0}"#;
+        let out_fail = swarm_tick(failed, "node-02", 1_000, None, None).unwrap();
+        assert_eq!(out_fail["interference"]["suppressed_by_shadow"], json!(true));
+        assert_eq!(out_fail["mode"], json!("PROOF_OF_SILENCE"));
+        assert_eq!(out_fail["emit"], json!(false));
     }
 
     #[tokio::test]

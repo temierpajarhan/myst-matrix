@@ -25,6 +25,7 @@ import orchestrator  # noqa: E402
 URL = orchestrator.DEFAULT_GRANULE_URL
 EXPECTED = orchestrator.DEFAULT_GRANULE_ID
 FULL = "scraping,data_transfer,dvpn,wireguard,monitoring"
+SAFE = "scraping,data_transfer,monitoring"
 
 
 def main() -> int:
@@ -47,7 +48,8 @@ def main() -> int:
     envs = {
         "node-02": {"NAT_MODE": "full_cone", "CPU_CORES": 4, "RAM_MB": 8192},
         "node-03": {"NAT_MODE": "symmetric", "CPU_CORES": 4, "RAM_MB": 8192},
-        "node-04": {"NAT_MODE": "full_cone", "CPU_CORES": 2, "RAM_MB": 4096},
+        "node-04": {"NAT_MODE": "full_cone", "CPU_CORES": 2, "RAM_MB": 4096,
+                    "UNIQUE_IP": "0", "HAS_NET_ADMIN": "0"},
     }
     failures = []
 
@@ -93,8 +95,15 @@ def main() -> int:
     expected_profiles = {
         "node-02": {"services": FULL, "split": False, "ocean": False},
         "node-03": {"services": FULL, "split": True, "ocean": False},
-        "node-04": {"services": FULL, "split": False, "ocean": True, "relay": True},
+        "node-04": {"services": SAFE, "split": False, "ocean": False, "relay": True},
     }
+    expected_interference = {
+        "node-02": ("Direct-FullCone", "MystTraffic"),
+        "node-03": ("SplitSocket-MTU1280", "MystTraffic"),
+        "node-04": ("Compute-Mesh", "GolemProvider"),
+    }
+    base_metrics = {}
+    picked = {}
     for name, expected in expected_profiles.items():
         profile = (out.get("profiles") or {}).get(name) or {}
         check(profile.get("myst_services") == expected["services"],
@@ -117,6 +126,7 @@ def main() -> int:
             "has_net_admin": profile.get("has_net_admin"),
             "cpu_cores": profile.get("cpu_cores"),
             "ram_mb": profile.get("ram_mb"),
+            "has_kvm": profile.get("has_kvm", False),
             "demand_ocean": 1.0 if expected["ocean"] else 0.0,
             "demand_iroh_relay": 1.0 if expected.get("relay") else 0.0,
             "earned_myst_per_hour": 1.5, "active_sessions": 2,
@@ -129,6 +139,7 @@ def main() -> int:
               profile.get("myst_wireguard_mtu"))
         check(isinstance(profile.get("quota_pressure"), float),
               f"{name}: quota_pressure in CfC payload", profile.get("quota_pressure"))
+        base_metrics[name] = metrics
         state_file = os.path.join(workdir, f"cfc_state-{name}.bin")
         tick = orchestrator.layer1_call(
             "swarm-tick", input=json.dumps(metrics), node_id=name,
@@ -164,10 +175,44 @@ def main() -> int:
             check(interference.get("nu_polarity") == 1
                   and interference.get("nubar_polarity") == -1,
                   f"{name}: counter-interference nu(+1) <> nubar(-1)", interference)
-            check(interference.get("mode") in ("RESONANT", "PROOF_OF_SILENCE")
-                  and bool(interference.get("composite")),
-                  f"{name}: interference picked {interference.get('mode')} / {interference.get('composite')}",
-                  interference.get("composite"))
+            exp_composite, exp_flavor = expected_interference[name]
+            check(interference.get("mode") == "RESONANT",
+                  f"{name}: healthy quota -> RESONANT", interference.get("mode"))
+            check(interference.get("composite") == exp_composite
+                  and interference.get("flavor") == exp_flavor,
+                  f"{name}: interference picked {exp_composite} / {exp_flavor}",
+                  (interference.get("composite"), interference.get("flavor"),
+                   interference.get("overlap")))
+            picked[name] = (interference.get("composite"), interference.get("flavor"))
+
+    # PROOF_OF_SILENCE on an exhausted quota (quota_pressure = 0.98 > 0.95).
+    exhausted = dict(base_metrics["node-02"], quota_pressure=0.98)
+    starved_tick = orchestrator.layer1_call(
+        "swarm-tick", input=json.dumps(exhausted), node_id="node-02-exhausted",
+        cwasm=cwasm, state_file=os.path.join(workdir, "cfc_state-node-02-q98.bin"),
+        wasm=wasm, ticks=1)
+    starved = (starved_tick or {}).get("interference") or {}
+    check(bool(starved_tick) and starved.get("quota_insufficient") is True
+          and starved.get("mode") == "PROOF_OF_SILENCE"
+          and (starved_tick or {}).get("mode") == "PROOF_OF_SILENCE",
+          "quota exhausted (0.98): PROOF_OF_SILENCE",
+          (starved.get("mode"), (starved_tick or {}).get("mode"),
+           starved.get("quota_insufficient")))
+    # PROOF_OF_SILENCE on a ShadowMemory hit: reward failure folds the supply
+    # beam into the anti-spectrum before the interference.
+    failed = dict(base_metrics["node-02"], earned_myst_per_hour=0.0,
+                  active_sessions=0, connect_fail_rate=1.0)
+    blocked_tick = orchestrator.layer1_call(
+        "swarm-tick", input=json.dumps(failed), node_id="node-02-shadow",
+        cwasm=cwasm, state_file=os.path.join(workdir, "cfc_state-node-02-shadow.bin"),
+        wasm=wasm, ticks=1)
+    blocked = (blocked_tick or {}).get("interference") or {}
+    check(bool(blocked_tick) and blocked.get("suppressed_by_shadow") is True
+          and blocked.get("mode") == "PROOF_OF_SILENCE"
+          and (blocked_tick or {}).get("mode") == "PROOF_OF_SILENCE",
+          "shadow memory hit (blocked=True): PROOF_OF_SILENCE",
+          (blocked.get("mode"), (blocked_tick or {}).get("mode"),
+           blocked.get("suppressed_by_shadow")))
 
     if failures:
         print(f"SWARM_SEED FAILED: {len(failures)} check(s)", file=sys.stderr)
@@ -182,8 +227,9 @@ def main() -> int:
     print("SWARM_SEED_QUOTA_PRESSURE_OK", f"quota_pressure={pressures}",
           "Symmetric-MTU=1280 GranularShadow=ASN+region+protocol", flush=True)
     print("SWARM_SEED_INTERFERENCE_OK",
-          "nu_polarity=+1 nubar_polarity=-1 mode=RESONANT/PROOF_OF_SILENCE",
-          "composite=selected flavor=selected", flush=True)
+          "nu_polarity=+1 nubar_polarity=-1 quota_headroom=1-quota_pressure",
+          f"nodes={picked} proof_of_silence=quota_exhausted(0.98)+shadow_blocked",
+          flush=True)
     return 0
 
 

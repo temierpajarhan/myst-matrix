@@ -343,10 +343,19 @@ impl ShadowMemory {
     pub fn blocks_path(&self, asn: &str, region: &str, protocol: &str, threshold: f32) -> bool {
         self.resonance_path(asn, region, protocol) >= threshold
     }
+
+    /// Unpacked anti-spectrum (4-bit phases) for beam interference.
+    pub fn vector(&self) -> Vec<u8> {
+        unpack(&self.shadow, self.qf.dim)
+    }
 }
 
-/// Minimal `QuotaPressure` that still lets a constructive resonance happen.
-pub const QUOTA_MIN_PRESSURE: f32 = 0.05;
+/// Minimal quota headroom `(1 - QuotaPressure)` that still lets a
+/// constructive resonance happen. `quota_pressure = 0.0` is a fresh quota
+/// (full headroom), `1.0` is an exhausted quota.
+pub const QUOTA_MIN_HEADROOM: f32 = 0.05;
+/// `QuotaPressure` above which the quota counts as exhausted (`> 0.95`).
+pub const QUOTA_SILENCE_PRESSURE: f32 = 1.0 - QUOTA_MIN_HEADROOM;
 /// ShadowMemory resonance above which the capability beam is annihilated.
 pub const SHADOW_BLOCK_RESONANCE: f32 = 0.3;
 
@@ -355,11 +364,14 @@ pub const SHADOW_BLOCK_RESONANCE: f32 = 0.3;
 pub struct BeamOutcome {
     /// Spectral overlap of `nu` with the antipode of `nubar` (0..=1).
     pub overlap: f32,
+    /// `1 - quota_pressure` clamped to 0..=1 (1 = fresh quota).
+    pub quota_headroom: f32,
     /// True when the beams add constructively and pick a composite profile.
     pub constructive: bool,
     /// `nu` resonates with a failed path in ShadowMemory.
     pub suppressed_by_shadow: bool,
-    /// QuotaPressure is known and below [`QUOTA_MIN_PRESSURE`].
+    /// QuotaPressure is known and the headroom is below
+    /// [`QUOTA_MIN_HEADROOM`] (`quota_pressure > 0.95`).
     pub quota_insufficient: bool,
     /// `PROOF_OF_SILENCE` on destructive interference, `RESONANT` otherwise.
     pub mode: String,
@@ -375,11 +387,38 @@ impl BeamOutcome {
     }
 }
 
+/// Pick a real composite protocol and flavor from `W_supply` + `F_demand`.
+///
+/// Full-Cone with NET_ADMIN and a unique IP -> `Direct-FullCone` + `MystTraffic`;
+/// Symmetric / Split-Socket with NET_ADMIN -> `SplitSocket-MTU1280` +
+/// `MystTraffic`; a host without a unique IP or NET_ADMIN and with spare
+/// CPU/RAM -> `Compute-Mesh` + `GolemProvider` (wasmtime) / `OceanPhase2` (KVM).
+pub fn pick_composite(supply: &SupplyW, has_kvm: bool, demand: &DemandF) -> (String, String) {
+    let nat = supply.nat_mode.trim().to_ascii_lowercase();
+    if supply.unique_ip && supply.has_net_admin && nat == "full_cone" && !supply.split_socket {
+        ("Direct-FullCone".to_string(), "MystTraffic".to_string())
+    } else if supply.has_net_admin && (nat == "symmetric" || supply.split_socket) {
+        ("SplitSocket-MTU1280".to_string(), "MystTraffic".to_string())
+    } else if !(supply.unique_ip && supply.has_net_admin)
+        && supply.cpu_cores >= 1.0
+        && supply.ram_mb >= 2048.0
+    {
+        (
+            "Compute-Mesh".to_string(),
+            if has_kvm { "OceanPhase2".to_string() } else { "GolemProvider".to_string() },
+        )
+    } else if demand.ocean_compute >= 0.5 && supply.cpu_cores >= 2.0 && supply.ram_mb >= 2048.0 {
+        ("Compute-Mesh".to_string(), "OceanPhase2".to_string())
+    } else {
+        ("Relay-Mesh".to_string(), "IrohRelay".to_string())
+    }
+}
+
 /// Counter-propagating interference of the capability beam `nu` (Supply,
 /// polarity `+1`) and the inverse beam `nubar` (Demand + ShadowMemory +
 /// Biscuit, polarity `-1`).
 ///
-/// Destructive interference (shadow match or not enough QuotaPressure) falls
+/// Destructive interference (shadow match or not enough quota headroom) falls
 /// back to `PROOF_OF_SILENCE`; constructive interference chooses a composite
 /// protocol + flavor.
 pub fn interfere(
@@ -394,14 +433,17 @@ pub fn interfere(
     let overlap = ((qf.similarity(nu, &anti) + 1.0) * 0.5).clamp(0.0, 1.0);
     let suppressed_by_shadow = shadow.blocks(nu, SHADOW_BLOCK_RESONANCE)
         || shadow.resonance(nu) >= SHADOW_BLOCK_RESONANCE;
-    let quota_insufficient = quota_known && quota_pressure < QUOTA_MIN_PRESSURE;
+    // QuotaPressure 0.0 = fresh quota (full headroom), 1.0 = exhausted.
+    let pressure = if quota_pressure.is_finite() {
+        quota_pressure.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let quota_headroom = (1.0 - pressure).clamp(0.0, 1.0);
+    let quota_insufficient = quota_known && quota_headroom < QUOTA_MIN_HEADROOM;
     let constructive = !suppressed_by_shadow && !quota_insufficient && overlap >= 0.35;
     let (composite, flavor) = if constructive {
-        if overlap >= 0.75 {
-            ("FullCone-5services", "WireGuard")
-        } else {
-            ("SplitSocket-MTU1280", "IrohRelay")
-        }
+        ("Relay-Mesh", "IrohRelay")
     } else if quota_insufficient {
         ("Safe-TCP-scraping", "GolemProvider")
     } else {
@@ -409,6 +451,7 @@ pub fn interfere(
     };
     BeamOutcome {
         overlap: round3(overlap),
+        quota_headroom: round3(quota_headroom),
         constructive,
         suppressed_by_shadow,
         quota_insufficient,
@@ -514,6 +557,8 @@ pub struct SupplyW {
     pub safe_exit: bool,
     pub high_jitter: bool,
     pub bad_subnets: Vec<String>,
+    /// `/dev/kvm` availability for the Golem/Ocean compute runtime.
+    pub has_kvm: bool,
 }
 
 impl Default for SupplyW {
@@ -529,6 +574,7 @@ impl Default for SupplyW {
             safe_exit: false,
             high_jitter: false,
             bad_subnets: Vec::new(),
+            has_kvm: false,
         }
     }
 }
@@ -549,10 +595,10 @@ impl SupplyW {
             self.bad_subnets.join("+")
         };
         qf.from_seed(&format!(
-            "supply:nat={}:sysctl={}:split={}:unique={}:netadmin={}:cpu={:.1}:ram={:.0}:safe={}:jitter={}:bad={}",
+            "supply:nat={}:sysctl={}:split={}:unique={}:netadmin={}:cpu={:.1}:ram={:.0}:safe={}:jitter={}:bad={}:kvm={}",
             self.nat_mode, self.sysctl_ok, self.split_socket, self.unique_ip,
             self.has_net_admin, self.cpu_cores, self.ram_mb, self.safe_exit,
-            self.high_jitter, bad
+            self.high_jitter, bad, self.has_kvm
         ))
     }
 
@@ -596,8 +642,14 @@ impl SupplyW {
             MYST_SAFE_SERVICES
         };
         let ocean = self.ocean_capable() && demand.ocean_compute >= 0.5;
-        let relay = self.ready()
-            && (!self.unique_ip || demand.iroh_relay >= 0.5 || ocean || split);
+        // Without a unique IP or NET_ADMIN WireGuard is not possible: the node
+        // falls back to the Iroh relay instead of going dark.
+        let relay = self.sysctl_ok
+            && (!self.unique_ip
+                || !self.has_net_admin
+                || split
+                || ocean
+                || demand.iroh_relay >= 0.5);
         let flavor = if relay { "IrohRelay" } else { "WireGuard" };
         let packed = pack(&state);
         ResonanceDecision {
@@ -801,27 +853,58 @@ mod tests {
     fn counter_interference_resonates_and_suppresses() {
         let mut shadow = ShadowMemory::new(DEFAULT_DIM);
         let qf = QFhrr4::new(DEFAULT_DIM);
-        let demand = qf.from_seed("demand:wireguard+dvpn+scraping");
-        let nubar = demand;
-        // Capability beam is antipodal to the inverse demand beam.
-        let nu = qf.antipode(&nubar);
-        // Clean shadow, enough quota, antipodal beams -> constructive resonance.
-        let resonant = interfere(&nu, &nubar, &shadow, 0.6, true);
-        assert!(resonant.constructive, "antipodal beams must resonate: {resonant:?}");
+        let supply = SupplyW::default();
+        let demand = DemandF::default();
+        // Real beams: nu from W_supply, nubar from F_demand + ShadowMemory + Biscuit.
+        let nu = supply.phases(&qf);
+        let biscuit = qf.from_seed("biscuit:slot:node-02:gen1");
+        let nubar = qf.bundle(&[&demand.phases(&qf), &shadow.vector(), &biscuit]);
+        // Fresh quota (pressure 0.0007) + clean shadow -> constructive resonance.
+        let resonant = interfere(&nu, &nubar, &shadow, 0.0007, true);
+        assert!(resonant.constructive, "healthy beams must resonate: {resonant:?}");
         assert!(!resonant.silent());
-        assert!(!resonant.composite.is_empty());
-        assert!(resonant.overlap > 0.9);
-        // Known low QuotaPressure -> destructive interference -> PROOF_OF_SILENCE.
-        let starved = interfere(&nu, &nubar, &shadow, 0.0, true);
+        assert!(resonant.quota_headroom > 0.99);
+        let (composite, flavor) = pick_composite(&supply, supply.has_kvm, &demand);
+        assert_eq!(composite, "Direct-FullCone");
+        assert_eq!(flavor, "MystTraffic");
+        // Medium pressure 0.1667 is still healthy (headroom 0.83).
+        assert!(interfere(&nu, &nubar, &shadow, 0.1667, true).constructive);
+        // Exhausted quota (pressure 0.98 > 0.95) -> PROOF_OF_SILENCE.
+        let starved = interfere(&nu, &nubar, &shadow, 0.98, true);
         assert!(starved.quota_insufficient);
         assert!(starved.silent());
         assert_eq!(starved.flavor, "GolemProvider");
         // ShadowMemory match -> destructive interference -> PROOF_OF_SILENCE.
         shadow.bundle_fail(&nu);
-        let blocked = interfere(&nu, &nubar, &shadow, 0.6, true);
+        let blocked = interfere(&nu, &nubar, &shadow, 0.0007, true);
         assert!(blocked.suppressed_by_shadow);
         assert!(blocked.silent());
         assert!(!blocked.constructive);
+    }
+
+    #[test]
+    fn pick_composite_distinguishes_real_supply_profiles() {
+        let demand = DemandF::default();
+        // node-02: Full-Cone + NET_ADMIN + unique IP.
+        let full = SupplyW { nat_mode: "full_cone".into(), unique_ip: true,
+            has_net_admin: true, cpu_cores: 4.0, ram_mb: 8192.0, ..SupplyW::default() };
+        assert_eq!(pick_composite(&full, false, &demand),
+                   ("Direct-FullCone".to_string(), "MystTraffic".to_string()));
+        // node-03: Symmetric + NET_ADMIN -> Split-Socket.
+        let symmetric = SupplyW { nat_mode: "symmetric".into(), split_socket: true,
+            unique_ip: true, has_net_admin: true, cpu_cores: 4.0, ram_mb: 8192.0,
+            ..SupplyW::default() };
+        assert_eq!(pick_composite(&symmetric, false, &demand),
+                   ("SplitSocket-MTU1280".to_string(), "MystTraffic".to_string()));
+        // node-04: Hosting 2vCPU, no unique IP / NET_ADMIN -> Compute-Mesh.
+        let hosting = SupplyW { nat_mode: "full_cone".into(), unique_ip: false,
+            has_net_admin: false, cpu_cores: 2.0, ram_mb: 4096.0, has_kvm: false,
+            ..SupplyW::default() };
+        assert_eq!(pick_composite(&hosting, hosting.has_kvm, &demand),
+                   ("Compute-Mesh".to_string(), "GolemProvider".to_string()));
+        let hosting_kvm = SupplyW { has_kvm: true, ..hosting.clone() };
+        assert_eq!(pick_composite(&hosting_kvm, hosting_kvm.has_kvm, &demand),
+                   ("Compute-Mesh".to_string(), "OceanPhase2".to_string()));
     }
 
     #[test]
