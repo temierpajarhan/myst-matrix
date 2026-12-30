@@ -136,7 +136,7 @@ set_secret AKASH_API_KEY "${AKASH_API_KEY:-}"
 # ---------- 6. wait for matrix-ci ----------
 # layer1-ci runs only when matrix/layer1 changed; report it when present.
 for _wf in matrix-ci meta-actor-ci reagents-ci layer1-ci; do
-  log "workflow $wf: $(gh run list --workflow=$_wf.yml --branch "$BRANCH" --limit 1 \
+  log "workflow $_wf: $(gh run list --workflow=$_wf.yml --branch "$BRANCH" --limit 1 \
         --json status,conclusion -q '.[0] | "\(.status)/\(.conclusion)"' 2>/dev/null || echo 'no runs yet')"
 done
 
