@@ -658,7 +658,7 @@ def swarm_profile_for_env(env: dict) -> dict:
     cpu = _to_float(env.get("CPU_CORES", env.get("cpu_cores", 2.0)))
     ram = _to_float(env.get("RAM_MB", env.get("ram_mb", 2048.0)))
     services = select_myst_services(nat, jitter, safe, None, net_admin, split, loss)
-    ocean = bool(net_admin and cpu >= 2.0 and ram >= 2048.0 and not safe)
+    ocean = bool(net_admin and not safe and 2.0 <= cpu <= 2.0 and ram >= 2048.0)
     relay = bool(ocean or not net_admin or nat != "full_cone")
     return {"nat_mode": nat, "sysctl_ok": bool(env.get("SYSCTL_OK", env.get("sysctl_ok", True))),
             "split_socket": bool(split and net_admin), "unique_ip": bool(env.get("unique_ip", True)),

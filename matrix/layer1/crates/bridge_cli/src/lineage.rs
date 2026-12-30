@@ -321,7 +321,7 @@ pub fn mitosis(parent: &str, child: &str, dir: &str, now: u64) -> Result<Value> 
     let budget = CoeffectBudget {
         max_handoffs: 4,
         max_ticks: 10_000,
-        max_bytes: 1_000_000,
+        max_bytes: 100_000_000,
     };
     let biscuit = authority
         .issue_graded(child, 1, 600, now, budget)
@@ -467,7 +467,7 @@ pub fn swarm_seed(
     let budget = CoeffectBudget {
         max_handoffs: 4,
         max_ticks: 10_000,
-        max_bytes: 1_000_000,
+        max_bytes: 100_000_000,
     };
     let mut results = Vec::new();
     let mut phis: Vec<f32> = Vec::new();

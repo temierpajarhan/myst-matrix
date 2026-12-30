@@ -622,9 +622,19 @@ launch_myst() {
     --data-dir="$TMPFS_DIR" \
     --log-dir="$TMPFS_DIR/logs" \
     --firewall.protected.networks=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,100.64.0.0/10,169.254.0.0/16 \
-    --udp.ports=23000:23029 \
-    --payment.price-gib="${MYST_PRICE_GIB:-0.1}" \
-    --payment.price-hour="${MYST_PRICE_HOUR:-6e-05}"
+    --udp.ports=23000:23029
+  # myst 1.43.8 removed --payment.price-*; pass market prices only when
+  # the binary defines them, so the daemon never exits on an unknown flag.
+  _myst_help="$("$MYST_BIN" --help 2>&1 || true)"
+  case "$_myst_help" in
+    *--payment.price-gib*)
+      set -- "$@" \
+        --payment.price-gib="${MYST_PRICE_GIB:-0.1}" \
+        --payment.price-hour="${MYST_PRICE_HOUR:-6e-05}"
+      log "market prices: giB=${MYST_PRICE_GIB:-0.1} hour=${MYST_PRICE_HOUR:-6e-05}" ;;
+    *)
+      log "myst has no --payment.price-* flags; using built-in pricing" ;;
+  esac
   if [ -n "$RPC_PROXY" ]; then
     set -- "$@" --ether.client.rpcl2="$RPC_PROXY"
   fi
