@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -25,6 +26,32 @@ def api_get(url, token, raw=False):
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = resp.read()
     return data if raw else json.loads(data.decode() or "{}")
+
+
+def download_artifact(url, token):
+    """GitHub answers 302 to a signed blob URL; never forward the Bearer token
+    to that URL (Azure returns 401), so follow the redirect manually."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "matrix-swarm-live-flight",
+    })
+    try:
+        with opener.open(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            location = exc.headers.get("Location")
+            if location:
+                with urllib.request.urlopen(location, timeout=180) as resp2:
+                    return resp2.read()
+        raise
 
 
 def main() -> int:
@@ -58,7 +85,7 @@ def main() -> int:
         print("ARTIFACT_TIMEOUT " + args.name, file=sys.stderr)
         return 1
     url = artifact.get("archive_download_url")
-    data = api_get(url, token, raw=True)
+    data = download_artifact(url, token)
     os.makedirs(args.out, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = zf.namelist()
