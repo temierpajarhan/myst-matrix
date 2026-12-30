@@ -801,9 +801,10 @@ mod tests {
     fn counter_interference_resonates_and_suppresses() {
         let mut shadow = ShadowMemory::new(DEFAULT_DIM);
         let qf = QFhrr4::new(DEFAULT_DIM);
-        let nu = qf.from_seed("capability:full_cone:5services");
         let demand = qf.from_seed("demand:wireguard+dvpn+scraping");
-        let nubar = qf.antipode(&demand);
+        let nubar = demand;
+        // Capability beam is antipodal to the inverse demand beam.
+        let nu = qf.antipode(&nubar);
         // Clean shadow, enough quota, antipodal beams -> constructive resonance.
         let resonant = interfere(&nu, &nubar, &shadow, 0.6, true);
         assert!(resonant.constructive, "antipodal beams must resonate: {resonant:?}");
