@@ -114,15 +114,19 @@ async def yapapi_worker(ctx, _data):
     yield script
 
 
-async def yapapi_run(budget):
+async def yapapi_run(budget, payment_network=None):
     from yapapi import Golem
     from yapapi.payload import vm
 
+    kwargs = {"budget": budget, "subnet_tag": "public"}
+    if payment_network:
+        kwargs["payment_network"] = payment_network
+        kwargs["payment_driver"] = "erc20"
     results = []
-    async with Golem(budget=budget, subnet_tag="public") as golem:
+    async with Golem(**kwargs) as golem:
         payload = vm.repo(image_hash=ALPINE_HASH)
         async for task in golem.execute_tasks(yapapi_worker, [None], payload=payload,
-                                               timeout=360):
+                                               timeout=120):
             results.append({"result": str(task.result), "status": str(task)})
             print("GOLEM_TASK_DONE " + str(task), flush=True)
     return results
@@ -146,38 +150,54 @@ def main() -> int:
         report["steps"].append(item)
         return item
 
+    def parse_id(text):
+        try:
+            doc = json.loads(text)
+        except Exception:
+            return ""
+        if isinstance(doc, dict):
+            if isinstance(doc.get("Ok"), dict):
+                doc = doc["Ok"]
+            return doc.get("nodeId") or doc.get("id") or doc.get("address") or ""
+        return str(doc or "")
+
+    def parse_key(text):
+        text = (text or "").strip()
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, str):
+                return doc.strip().strip('"')
+            if isinstance(doc, dict):
+                if doc.get("key"):
+                    return str(doc["key"]).strip()
+                for field in ("keys", "items"):
+                    for item in doc.get(field) or []:
+                        if isinstance(item, dict) and item.get("key"):
+                            return str(item["key"]).strip()
+        except Exception:
+            pass
+        line = text.splitlines()[-1] if text else ""
+        return line.strip().strip('"').split()[-1] if line else ""
+
     show = run([args.yagna, "id", "show", "--json"], timeout=60)
     record("id_show", show)
-    try:
-        report["yagna_id"] = json.loads(show["stdout"]).get("id", "")
-    except Exception:
-        report["yagna_id"] = (show["stdout"] or "").strip().splitlines()[-1] if show["stdout"] else ""
+    report["yagna_id"] = parse_id(show["stdout"])
+    if not report["yagna_id"]:
+        plain = run([args.yagna, "id", "show"], timeout=60)
+        record("id_show_plain", plain)
+        report["yagna_id"] = parse_id(plain["stdout"]) or (plain["stdout"] or "").strip().splitlines()[-1]
     if not report["yagna_id"]:
         report["errors"].append("yagna id show failed")
 
     keys = run([args.yagna, "app-key", "list", "--json"], timeout=60)
     record("app_key_list", keys)
-    key = ""
-    try:
-        parsed = json.loads(keys["stdout"])
-        if isinstance(parsed, dict):
-            parsed = parsed.get("keys") or parsed.get("items") or [parsed]
-        for item in parsed or []:
-            if isinstance(item, dict) and item.get("key"):
-                key = item["key"]
-                break
-    except Exception:
-        pass
+    key = parse_key(keys["stdout"])
+    if not re.fullmatch(r"[0-9a-fA-F]{16,64}", key or ""):
+        key = ""
     if not key:
         created = run([args.yagna, "app-key", "create", "requestor", "--json"], timeout=60)
         record("app_key_create", created)
-        try:
-            doc = json.loads(created["stdout"])
-            key = doc.get("key") or ""
-        except Exception:
-            key = (created["stdout"] or "").strip().splitlines()[-1] if created["stdout"] else ""
-        if key and " " in key:
-            key = key.split()[-1]
+        key = parse_key(created["stdout"])
     report["app_key"] = key
     if not key:
         report["errors"].append("no yagna app key")
@@ -196,7 +216,23 @@ def main() -> int:
             report["offer_id"] = external[0].get("offer_id") or ""
             report["provider_id"] = external[0]["provider_id"]
         try:
-            report["task"] = asyncio.run(yapapi_run(args.budget))
+            networks = []
+            if os.environ.get("GOLEM_NETWORK"):
+                networks.append(os.environ["GOLEM_NETWORK"])
+            networks += ["hoodi", "erc20-hoodi-tglm", "holesky", "erc20-holesky-tglm", "mainnet"]
+            seen = set()
+            for net in networks:
+                if net in seen:
+                    continue
+                seen.add(net)
+                try:
+                    report["network"] = net
+                    report["task"] = asyncio.run(yapapi_run(args.budget, net))
+                    report["errors"] = [e for e in report["errors"] if not e.startswith("yapapi")]
+                    break
+                except Exception as exc:
+                    report["errors"].append("yapapi[%s]: %s" % (net, repr(exc)[:300]))
+                    report["errors"] = report["errors"][-6:]
         except Exception as exc:
             report["errors"].append("yapapi: " + repr(exc)[:400])
 

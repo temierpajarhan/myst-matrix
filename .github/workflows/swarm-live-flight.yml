@@ -35,8 +35,13 @@ jobs:
       - name: Download layer1 release bundle (layer1-latest)
         run: |
           mkdir -p "$RUNNER_TEMP/l1"
-          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
-            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest")"
+          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" \
+            -o "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" "$ASSET_URL"
           tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
           chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
           ls -l "$RUNNER_TEMP/l1"
@@ -90,8 +95,13 @@ jobs:
       - name: Download layer1 release bundle (layer1-latest)
         run: |
           mkdir -p "$RUNNER_TEMP/l1"
-          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
-            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest")"
+          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" \
+            -o "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" "$ASSET_URL"
           tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
           chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
 
@@ -285,8 +295,13 @@ jobs:
       - name: Download layer1 release bundle (layer1-latest)
         run: |
           mkdir -p "$RUNNER_TEMP/l1"
-          gh release download layer1-latest -R "$GITHUB_REPOSITORY" \
-            -p layer1-release-linux-amd64.tar.gz -D "$RUNNER_TEMP/l1" --clobber
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/layer1-latest")"
+          ASSET_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([a["url"] for a in d["assets"] if a["name"]=="layer1-release-linux-amd64.tar.gz"][0])')"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" \
+            -o "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" "$ASSET_URL"
           tar -xzf "$RUNNER_TEMP/l1/layer1-release-linux-amd64.tar.gz" -C "$RUNNER_TEMP/l1"
           chmod +x "$RUNNER_TEMP/l1/layer1-bridge"
 
