@@ -276,6 +276,9 @@ jobs:
           docker stop -t 25 nodeA
           docker logs nodeA 2>&1 | tail -40
           docker cp nodeA:/var/lib/mysterium-node/layer1/cfc_state-node-02.bin "$RUNNER_TEMP/state/cfc_state-restored.bin" 2>/dev/null || true
+          if [ ! -s "$RUNNER_TEMP/state/cfc_state-restored.bin" ] && [ -s "$RUNNER_TEMP/state/cfc_state-node-02.bin" ]; then
+            cp "$RUNNER_TEMP/state/cfc_state-node-02.bin" "$RUNNER_TEMP/state/cfc_state-restored.bin"
+          fi
           # The bundle is pushed by root inside the container (0600); copy it out with docker cp.
           docker cp nodeA:/state/state-bundle.age "$RUNNER_TEMP/state-bundle.age"
           mv -f "$RUNNER_TEMP/state-bundle.age" "$RUNNER_TEMP/state/state-bundle.age"
@@ -564,6 +567,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/yagna/golem-requestor-linux-v0.18.2.tar.gz" -C "$RUNNER_TEMP/yagna"
           YAGNA_BIN="$(find "$RUNNER_TEMP/yagna" -type f -name yagna | head -1)"
           chmod +x "$YAGNA_BIN"
+          # yapapi needs the gftp binary; it ships inside the requestor .deb, not the tarball.
+          curl -fsSL -o "$RUNNER_TEMP/yagna/requestor.deb" \
+            "https://github.com/golemfactory/yagna/releases/download/v0.18.2/golem-requestor_v0.18.2_amd64.deb"
+          dpkg-deb -x "$RUNNER_TEMP/yagna/requestor.deb" "$RUNNER_TEMP/yagna/deb"
+          cp "$RUNNER_TEMP/yagna/deb/usr/bin/gftp" "$RUNNER_TEMP/yagna/gftp"
+          chmod +x "$RUNNER_TEMP/yagna/gftp"
+          "$RUNNER_TEMP/yagna/gftp" --version 2>&1 | head -2 || true
           echo "YAGNA_BIN=$YAGNA_BIN" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/yagna" >> "$GITHUB_PATH"
           "$YAGNA_BIN" --version
@@ -603,6 +613,7 @@ jobs:
           name: golem-live-report
           path: |
             ${{ runner.temp }}/yagna/golem-report.json
+            ${{ runner.temp }}/yagna/golem-report.json.yagna.log
             ${{ runner.temp }}/yagna/id.json
           if-no-files-found: warn
 

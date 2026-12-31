@@ -58,7 +58,10 @@ def list_offers(key):
     for query in ("?limit=200", "?limit=100&runtime=vm"):
         try:
             doc = api_get("/market-api/v1/offers" + query, key)
-            items.extend(doc.get("items") or [])
+            if isinstance(doc, list):
+                items.extend(doc)
+            elif isinstance(doc, dict):
+                items.extend(doc.get("items") or doc.get("offers") or [])
             if items:
                 break
         except Exception as exc:
@@ -221,7 +224,7 @@ def main() -> int:
             networks = []
             if os.environ.get("GOLEM_NETWORK"):
                 networks.append(os.environ["GOLEM_NETWORK"])
-            networks += ["hoodi", "erc20-hoodi-tglm", "holesky", "erc20-holesky-tglm", "mainnet"]
+            networks += ["hoodi", "holesky", "mainnet"]
             seen = set()
             for net in networks:
                 if net in seen:

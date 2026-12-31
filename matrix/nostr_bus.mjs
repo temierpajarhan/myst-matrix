@@ -175,17 +175,26 @@ async function waitEvent(args) {
     return true;
   };
   const sockets = [];
+  let timer = null;
+  let poll = null;
+  let pollStop = null;
+  let resolveWait = null;
   const finish = (ev) => {
     if (found) return;
     found = ev;
     for (const ws of sockets) { try { ws.close(); } catch {} }
+    if (timer) clearTimeout(timer);
+    if (poll) clearInterval(poll);
+    if (pollStop) clearTimeout(pollStop);
+    if (resolveWait) resolveWait();
   };
   await new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
+    resolveWait = resolve;
+    timer = setTimeout(resolve, timeoutMs);
     let pending = args.relays.length;
     for (const url of args.relays) {
       let ws;
-      try { ws = new WebSocket(url); } catch { if (--pending === 0) clearTimeout(timer); continue; }
+      try { ws = new WebSocket(url); } catch { if (--pending === 0) { clearTimeout(timer); resolve(); } continue; }
       sockets.push(ws);
       const sub = 'm' + crypto.randomBytes(4).toString('hex');
       ws.onopen = () => ws.send(JSON.stringify(['REQ', sub, { kinds: [kind], '#d': [args.d], since, limit: 20 }]));
@@ -199,9 +208,12 @@ async function waitEvent(args) {
       ws.onerror = () => {};
       ws.onclose = () => { if (found) { clearTimeout(timer); resolve(); } };
     }
-    const poll = setInterval(() => { if (found) { clearInterval(poll); resolve(); } }, 200);
-    setTimeout(() => clearInterval(poll), timeoutMs + 1000);
+    poll = setInterval(() => { if (found) finish(found); }, 200);
+    pollStop = setTimeout(() => clearInterval(poll), timeoutMs + 1000);
   });
+  if (timer) clearTimeout(timer);
+  if (poll) clearInterval(poll);
+  if (pollStop) clearTimeout(pollStop);
   if (!found) {
     console.log('NOSTR_WAIT ' + JSON.stringify({ ok: false, d: args.d, timeout_s: Number(args.timeout || 90) }));
     process.exitCode = 1;
