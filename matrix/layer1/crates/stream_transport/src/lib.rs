@@ -163,13 +163,12 @@ pub async fn serve_blob(
     Ok(())
 }
 
-/// Receive one blob from a peer identified by its id (discovery resolves it).
+/// Receive one blob from a peer with a full EndpointAddr (relay + direct IPs).
 pub async fn recv_blob(
     endpoint: &Endpoint,
-    peer: iroh::EndpointId,
+    addr: EndpointAddr,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    let addr = EndpointAddr::new(peer);
     let connection = endpoint.connect(addr, LAYER1_ALPN).await.map_err(err)?;
     let (_send, mut recv) = connection.accept_bi().await.map_err(err)?;
     let buf = recv.read_to_end(max_bytes).await.map_err(err)?;
@@ -220,6 +219,36 @@ mod tests {
         packets.push(mixed);
         let decoded = decode_generation(packets, k, symbol_len, data.len()).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[tokio::test]
+    async fn iroh_loopback_serve_recv_blob() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = tokio::time::timeout(std::time::Duration::from_secs(30), bind_server())
+            .await
+            .expect("bind timeout")
+            .expect("bind server");
+        let addr = addr_of(&server);
+        let client = tokio::time::timeout(std::time::Duration::from_secs(30), bind_client())
+            .await
+            .expect("bind timeout")
+            .expect("bind client");
+        let blob = b"layer1-iroh-serve-recv".to_vec();
+        let expected = blob.clone();
+        let serve = tokio::spawn(async move { serve_blob(&server, &blob).await.map(|_| ()) });
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            recv_blob(&client, addr, 64 * 1024),
+        )
+        .await
+        .expect("recv timeout")
+        .expect("recv");
+        assert_eq!(got, expected);
+        tokio::time::timeout(std::time::Duration::from_secs(30), serve)
+            .await
+            .expect("serve timeout")
+            .expect("serve join")
+            .expect("serve");
     }
 
     #[tokio::test]

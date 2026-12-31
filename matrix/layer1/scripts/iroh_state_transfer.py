@@ -42,6 +42,7 @@ def cmd_serve(args):
          "--max-bytes", str(args.max_bytes)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     endpoint_id = ""
+    endpoint_addr = None
     deadline = time.time() + args.ready_timeout
     while time.time() < deadline:
         line = proc.stdout.readline()
@@ -57,6 +58,7 @@ def cmd_serve(args):
             continue
         if ev.get("event") == "ready" and ev.get("endpoint_id"):
             endpoint_id = ev["endpoint_id"]
+            endpoint_addr = ev.get("endpoint_addr")
             break
     if not endpoint_id:
         try:
@@ -72,6 +74,7 @@ def cmd_serve(args):
         "role": "state-serve",
         "host": os.environ.get("RUNNER_NAME", os.uname().nodename),
         "endpoint_id": endpoint_id,
+        "endpoint_addr": endpoint_addr,
         "file": os.path.basename(args.file),
         "bytes": os.path.getsize(args.file),
         "sha256": sha256_file(args.file),
@@ -92,6 +95,9 @@ def cmd_serve(args):
     except subprocess.TimeoutExpired:
         proc.kill()
         raise RuntimeError("iroh-serve timed out waiting for receiver")
+    out_tail = proc.stdout.read() if proc.stdout else ""
+    if out_tail.strip():
+        print("[serve] " + out_tail.strip()[-1000:], flush=True)
     err = proc.stderr.read() if proc.stderr else ""
     if err:
         print("[serve!] " + err[-1000:], flush=True)
@@ -160,10 +166,21 @@ def cmd_recv(args):
         if not peer:
             failures.append("no endpoint_id")
             continue
-        proc = subprocess.run(
-            [os.path.abspath(args.bridge), "--op", "iroh-recv", "--peer", peer,
-             "--out", archive, "--max-bytes", str(args.max_bytes)],
-            capture_output=True, text=True, timeout=args.recv_timeout)
+        addr = endpoint.get("endpoint_addr")
+        cmd = [os.path.abspath(args.bridge), "--op", "iroh-recv", "--peer", peer,
+               "--out", archive, "--max-bytes", str(args.max_bytes)]
+        if addr:
+            addr_file = args.out + ".addr.json"
+            with open(addr_file, "w", encoding="utf-8") as fh:
+                json.dump(addr, fh)
+            cmd += ["--addr-file", addr_file]
+            print("IROH_RECV_ENDPOINT_ADDR " + json.dumps(addr, separators=(",", ":")), flush=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=args.recv_timeout)
+        except subprocess.TimeoutExpired:
+            failures.append("iroh-recv timeout")
+            continue
         print((proc.stdout or "").strip(), flush=True)
         if proc.stderr:
             print("[recv!] " + proc.stderr.strip()[-1000:], flush=True)
@@ -183,6 +200,7 @@ def cmd_recv(args):
             "ok": True,
             "op": "iroh-recv",
             "peer_endpoint_id": peer,
+            "endpoint_addr_used": bool(addr),
             "sender_host": endpoint.get("host"),
             "bytes": os.path.getsize(archive),
             "sha256": digest,

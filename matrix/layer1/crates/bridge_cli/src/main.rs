@@ -24,7 +24,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use cfc_granule::Decision;
 use epoch_crypto::{blind_grant, EpochId, RevocationRegistry, SlotAuthority};
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId};
 use serde_json::json;
 
 pub(crate) fn arg(args: &[String], name: &str) -> Option<String> {
@@ -420,7 +420,8 @@ fn op_iroh_serve(args: &[String]) -> Result<serde_json::Value> {
         .block_on(stream_transport::bind_server())
         .map_err(|e| anyhow!(e.to_string()))?;
     let endpoint_id = endpoint.id().to_string();
-    println!("{}", serde_json::json!({"event": "ready", "endpoint_id": endpoint_id}));
+    let endpoint_addr = endpoint.addr();
+    println!("{}", serde_json::json!({"event": "ready", "endpoint_id": endpoint_id, "endpoint_addr": endpoint_addr}));
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
     runtime
@@ -431,15 +432,22 @@ fn op_iroh_serve(args: &[String]) -> Result<serde_json::Value> {
         "op": "iroh-serve",
         "bytes": data.len(),
         "endpoint_id": endpoint_id,
+        "endpoint_addr": endpoint_addr,
     }))
 }
 
 fn op_iroh_recv(args: &[String]) -> Result<serde_json::Value> {
-    let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer is required"))?;
-    let peer: EndpointId = peer_text
-        .trim()
-        .parse()
-        .with_context(|| format!("parse --peer {peer_text}"))?;
+    let addr: EndpointAddr = if let Some(path) = arg(args, "--addr-file") {
+        let text = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
+        serde_json::from_str(&text).with_context(|| format!("parse EndpointAddr {path}"))?
+    } else {
+        let peer_text = arg(args, "--peer").ok_or_else(|| anyhow!("--peer or --addr-file is required"))?;
+        let peer: EndpointId = peer_text
+            .trim()
+            .parse()
+            .with_context(|| format!("parse --peer {peer_text}"))?;
+        EndpointAddr::new(peer)
+    };
     let out = arg(args, "--out").ok_or_else(|| anyhow!("--out is required"))?;
     let max_bytes = arg_usize(args, "--max-bytes", 64 * 1024 * 1024);
     let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
@@ -447,7 +455,7 @@ fn op_iroh_recv(args: &[String]) -> Result<serde_json::Value> {
         .block_on(stream_transport::bind_client())
         .map_err(|e| anyhow!(e.to_string()))?;
     let data = runtime
-        .block_on(stream_transport::recv_blob(&endpoint, peer, max_bytes))
+        .block_on(stream_transport::recv_blob(&endpoint, addr, max_bytes))
         .map_err(|e| anyhow!(e.to_string()))?;
     std::fs::write(&out, &data).with_context(|| format!("write {out}"))?;
     Ok(serde_json::json!({

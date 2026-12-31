@@ -71,7 +71,7 @@ def list_offers(key):
     out = []
     for offer in items:
         prov = offer.get("providerId") or offer.get("provider_id")
-        oid = offer.get("id")
+        oid = offer.get("offer_id") or offer.get("id")
         if not prov or (prov, oid) in seen:
             continue
         seen.add((prov, oid))
