@@ -34,11 +34,18 @@ jobs:
       - run: python3 -m pip install --quiet pyyaml
       - name: Render crypto-only SDL (ocean + layer1, no Web2 tokens)
         env:
-          STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
+          SECRET_STATE_KEY: ${{ secrets.STATE_KEY }}
           CRYPTO_ONLY: "1"
           OCEAN_IMAGE: "oceanprotocol/ocean-node:6.2.0"
           LAYER1_IMAGE: "ghcr.io/example/myst-mutator:ci"
         run: |
+          if [ -n "${SECRET_STATE_KEY:-}" ]; then
+            STATE_KEY="$SECRET_STATE_KEY"
+          else
+            STATE_KEY="$(openssl rand -hex 32)"
+          fi
+          echo "::add-mask::$STATE_KEY"
+          export STATE_KEY
           python3 - <<'PY'
           import os, sys
           sys.path.insert(0, "matrix")

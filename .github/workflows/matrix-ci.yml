@@ -18,7 +18,6 @@ env:
   REGISTRY: ghcr.io
   IMAGE_TAG: 1.43.8-matrix
   BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
-  FALLBACK_STATE_KEY: "matrix-ci-ephemeral-state-key-2026-change-me-0123456789"
   # TequilAPI is authenticated inside the node; the E2E probes must log in.
   # Must be >= 24 chars, otherwise the entrypoint derives its own password.
   TEQUILAPI_PASS: "ci-tequilapi-pass-0123456789"
@@ -152,6 +151,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve STATE_KEY (secret or ephemeral)
+        env:
+          SECRET_STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -n "${SECRET_STATE_KEY:-}" ]; then
+            KEY="$SECRET_STATE_KEY"
+          else
+            KEY="$(openssl rand -hex 32)"
+          fi
+          echo "::add-mask::$KEY"
+          echo "STATE_KEY=$KEY" >> "$GITHUB_ENV"
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -207,8 +218,6 @@ jobs:
           echo "$RESP" | grep -Eq '"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"'
 
       - name: Start nodeA on tmpfs
-        env:
-          STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-ci-ephemeral-state-key-2026-change-me-0123456789' }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"
@@ -328,8 +337,6 @@ jobs:
           PY
 
       - name: Check KDF unlock semantics on nodeA
-        env:
-          STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-ci-ephemeral-state-key-2026-change-me-0123456789' }}
         run: |
           # myst 1.43.8 queues unlock requests (HTTP 202) and rejects a wrong
           # passphrase asynchronously, so only the derived-correct passphrase is
@@ -392,8 +399,6 @@ jobs:
           echo "bundle present and age-encrypted ($(wc -c < "$RUNNER_TEMP/state-bundle.age") bytes)"
 
       - name: Start nodeB on clean tmpfs with same STATE_KEY and NODE_ID
-        env:
-          STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-ci-ephemeral-state-key-2026-change-me-0123456789' }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/myst-mutator:${IMAGE_TAG}"
           CA_B64="$(base64 -w0 "$RUNNER_TEMP/certs/cert.pem")"

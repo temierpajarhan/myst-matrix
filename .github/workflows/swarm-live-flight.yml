@@ -9,7 +9,6 @@ permissions:
   packages: read
 
 env:
-  STATE_KEY: ${{ secrets.STATE_KEY || 'matrix-live-flight-ephemeral-state-key-2026-change-me-0123456789' }}
   BENEFICIARY: "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5"
   EXPECTED_GRANULE: "granule://851812086d292c34a37b0b410fba27062e5e0a40cce5cecd47caa8e668850b81"
   GRANULE_URL: "https://arweave.net/P9peU6bKxduGQEyfjKbVqBs3N6HDp8Ep_5CwI6rBoo4"
@@ -21,6 +20,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve STATE_KEY (secret or ephemeral)
+        env:
+          SECRET_STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -n "${SECRET_STATE_KEY:-}" ]; then
+            KEY="$SECRET_STATE_KEY"
+            echo "EPHEMERAL_KEY=0" >> "$GITHUB_ENV"
+          else
+            KEY="$(openssl rand -hex 32)"
+            echo "EPHEMERAL_KEY=1" >> "$GITHUB_ENV"
+            mkdir -p "$RUNNER_TEMP/run-key"
+            printf '%s' "$KEY" > "$RUNNER_TEMP/run-key/state_key.txt"
+            chmod 600 "$RUNNER_TEMP/run-key/state_key.txt"
+          fi
+          echo "::add-mask::$KEY"
+          echo "STATE_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Upload ephemeral run key for workers
+        if: env.EPHEMERAL_KEY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-ephemeral-state-key
+          path: ${{ runner.temp }}/run-key/state_key.txt
+          if-no-files-found: error
 
       - uses: actions/setup-node@v4
         with:
@@ -81,6 +105,28 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download ephemeral run key (if no secret)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: run-ephemeral-state-key
+          path: ${{ runner.temp }}/run-key
+
+      - name: Resolve STATE_KEY (secret or ephemeral)
+        env:
+          SECRET_STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -n "${SECRET_STATE_KEY:-}" ]; then
+            KEY="$SECRET_STATE_KEY"
+          elif [ -s "$RUNNER_TEMP/run-key/state_key.txt" ]; then
+            KEY="$(cat "$RUNNER_TEMP/run-key/state_key.txt")"
+          else
+            echo "STATE_KEY is empty and no ephemeral key artifact found" >&2
+            exit 1
+          fi
+          echo "::add-mask::$KEY"
+          echo "STATE_KEY=$KEY" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -248,7 +294,7 @@ jobs:
           print("POLE_A_META " + json.dumps(meta))
           PY
 
-      - name: Upload pole-a-state artifact (state for Машина 3)
+      - name: Upload pole-a-state artifact (fallback for Машина 3)
         uses: actions/upload-artifact@v4
         with:
           name: pole-a-state
@@ -258,6 +304,24 @@ jobs:
             ${{ runner.temp }}/state/nodeA-identity.txt
             ${{ runner.temp }}/state/pole-a-meta.json
           if-no-files-found: error
+
+      - name: Publish iroh endpoint to nostr:// and serve state-bundle.age + cfc_state.bin
+        run: |
+          mkdir -p "$RUNNER_TEMP/state-transfer"
+          test -s "$RUNNER_TEMP/state/state-bundle.age"
+          test -s "$RUNNER_TEMP/state/cfc_state-restored.bin"
+          cp "$RUNNER_TEMP/state/state-bundle.age" "$RUNNER_TEMP/state-transfer/state-bundle.age"
+          cp "$RUNNER_TEMP/state/cfc_state-restored.bin" "$RUNNER_TEMP/state-transfer/cfc_state.bin"
+          cp "$RUNNER_TEMP/state/nodeA-identity.txt" "$RUNNER_TEMP/state-transfer/nodeA-identity.txt"
+          cp "$RUNNER_TEMP/state/pole-a-meta.json" "$RUNNER_TEMP/state-transfer/pole-a-meta.json"
+          tar -czf "$RUNNER_TEMP/state-transfer.tar.gz" -C "$RUNNER_TEMP/state-transfer" \
+            state-bundle.age cfc_state.bin nodeA-identity.txt pole-a-meta.json
+          python3 matrix/layer1/scripts/iroh_state_transfer.py serve \
+            --bridge "$RUNNER_TEMP/l1/layer1-bridge" \
+            --file "$RUNNER_TEMP/state-transfer.tar.gz" \
+            --d "matrix-swarm-state-${GITHUB_RUN_ID}" \
+            --out "$RUNNER_TEMP/state-p2p-serve.json"
+          cat "$RUNNER_TEMP/state-p2p-serve.json"
 
       - name: Live dialectica-node Pole - (iroh 1.7 + swarm_gossip, endpoint in nostr://)
         run: |
@@ -284,6 +348,28 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download ephemeral run key (if no secret)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: run-ephemeral-state-key
+          path: ${{ runner.temp }}/run-key
+
+      - name: Resolve STATE_KEY (secret or ephemeral)
+        env:
+          SECRET_STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -n "${SECRET_STATE_KEY:-}" ]; then
+            KEY="$SECRET_STATE_KEY"
+          elif [ -s "$RUNNER_TEMP/run-key/state_key.txt" ]; then
+            KEY="$(cat "$RUNNER_TEMP/run-key/state_key.txt")"
+          else
+            echo "STATE_KEY is empty and no ephemeral key artifact found" >&2
+            exit 1
+          fi
+          echo "::add-mask::$KEY"
+          echo "STATE_KEY=$KEY" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -327,16 +413,40 @@ jobs:
           node matrix/nostr_bus.mjs wait --d "matrix-swarm-seed-${GITHUB_RUN_ID}" \
             --timeout 600 --out "$RUNNER_TEMP/seed-tasks.json"
 
-      - name: Wait for pole-a-state artifact from Машина 2 (REST API)
+      - name: Direct P2P state transfer over iroh (EndpointAddr from nostr://)
+        id: p2p
+        continue-on-error: true
+        run: |
+          rm -rf "$RUNNER_TEMP/pole-a-state"
+          python3 matrix/layer1/scripts/iroh_state_transfer.py recv \
+            --bridge "$RUNNER_TEMP/l1/layer1-bridge" \
+            --d "matrix-swarm-state-${GITHUB_RUN_ID}" \
+            --out-dir "$RUNNER_TEMP/pole-a-state" \
+            --out "$RUNNER_TEMP/state-p2p-recv.json" \
+            --attempts 6 --wait-timeout 120 --lookback 3600
+          cat "$RUNNER_TEMP/state-p2p-recv.json"
+
+      - name: Fallback - Wait for pole-a-state artifact from Машина 2 (REST API)
+        if: steps.p2p.outcome != 'success'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          rm -rf "$RUNNER_TEMP/pole-a-state"
           python3 matrix/layer1/scripts/gh_artifact_wait.py \
             --name pole-a-state --out "$RUNNER_TEMP/pole-a-state" --timeout 1500
+          if [ -s "$RUNNER_TEMP/pole-a-state/cfc_state-restored.bin" ]; then
+            cp "$RUNNER_TEMP/pole-a-state/cfc_state-restored.bin" "$RUNNER_TEMP/pole-a-state/cfc_state.bin"
+          fi
           ls -l "$RUNNER_TEMP/pole-a-state"
+
+      - name: Verify transferred state-bundle.age and cfc_state.bin
+        run: |
+          test -s "$RUNNER_TEMP/pole-a-state/state-bundle.age"
+          test -s "$RUNNER_TEMP/pole-a-state/cfc_state.bin"
           head -c 30 "$RUNNER_TEMP/pole-a-state/state-bundle.age" | grep -q "age-encryption.org"
           cp "$RUNNER_TEMP/pole-a-state/state-bundle.age" "$RUNNER_TEMP/state-bundle.age"
           echo "STATE_BUNDLE_FROM_MACHINE_2 bytes=$(wc -c < "$RUNNER_TEMP/state-bundle.age")"
+          echo "CFC_STATE_FROM_MACHINE_2 bytes=$(wc -c < "$RUNNER_TEMP/pole-a-state/cfc_state.bin")"
 
       - name: Start myst-mutator nodeB (Машина 3) restoring state-bundle.age from Машина 2
         run: |
@@ -363,6 +473,7 @@ jobs:
             -e BACKUP_INTERVAL=20 \
             "$IMAGE"
           sleep 10
+          docker cp "$RUNNER_TEMP/pole-a-state/cfc_state.bin" nodeB:/var/lib/mysterium-node/layer1/cfc_state-node-02.bin 2>/dev/null || true
           docker logs nodeB 2>&1 | grep -iE "restor|state|bundle|granule|layer1" | head -30 || true
 
       - name: Verify identity and restored state on nodeB (Машина 3)
