@@ -309,6 +309,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish iroh endpoint to nostr:// and serve state-bundle.age + cfc_state.bin
+        continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/state-transfer"
           test -s "$RUNNER_TEMP/state/state-bundle.age"
@@ -581,7 +582,7 @@ jobs:
           echo "YAGNA_BIN=$YAGNA_BIN" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/yagna" >> "$GITHUB_PATH"
           "$YAGNA_BIN" --version
-          python3 -m pip install --quiet yapapi || true
+          python3 -m pip install --quiet setuptools yapapi || true
           python3 -c 'import yapapi; print("yapapi", yapapi.__version__)' || true
 
       - name: Start yagna service (headless, log to runner temp)

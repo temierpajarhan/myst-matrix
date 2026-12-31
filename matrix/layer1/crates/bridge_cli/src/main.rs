@@ -419,6 +419,12 @@ fn op_iroh_serve(args: &[String]) -> Result<serde_json::Value> {
     let endpoint = runtime
         .block_on(stream_transport::bind_server())
         .map_err(|e| anyhow!(e.to_string()))?;
+    let online = runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), endpoint.online()).await
+    });
+    if online.is_err() {
+        return Err(anyhow!("iroh endpoint did not come online within 60s (relay unavailable)"));
+    }
     let endpoint_id = endpoint.id().to_string();
     let endpoint_addr = endpoint.addr();
     println!("{}", serde_json::json!({"event": "ready", "endpoint_id": endpoint_id, "endpoint_addr": endpoint_addr}));
