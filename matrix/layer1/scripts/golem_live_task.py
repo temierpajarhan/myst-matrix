@@ -56,18 +56,21 @@ def api_get(path, key, timeout=20):
 
 def list_offers(key):
     items = []
-    for query in ("?limit=200", "?limit=100&runtime=vm"):
-        try:
-            doc = api_get("/market-api/v1/offers" + query, key)
-            if isinstance(doc, list):
-                items.extend(doc)
-            elif isinstance(doc, dict):
-                items.extend(doc.get("items") or doc.get("offers") or [])
-            if items:
-                break
-        except Exception as exc:
-            print("GOLEM_OFFERS_ERROR " + str(exc)[:200], flush=True)
-        time.sleep(2)
+    for _attempt in range(8):
+        for query in ("?limit=200", "?limit=100&runtime=vm"):
+            try:
+                doc = api_get("/market-api/v1/offers" + query, key)
+                if isinstance(doc, list):
+                    items.extend(doc)
+                elif isinstance(doc, dict):
+                    items.extend(doc.get("items") or doc.get("offers") or [])
+                if items:
+                    break
+            except Exception as exc:
+                print("GOLEM_OFFERS_ERROR " + str(exc)[:200], flush=True)
+            time.sleep(2)
+        if items:
+            break
     seen = set()
     out = []
     for offer in items:
@@ -234,8 +237,19 @@ def main() -> int:
     if not key:
         report["errors"].append("no yagna app key")
 
-    record("payment_init", run([args.yagna, "payment", "init", "--sender"], timeout=180))
-    record("payment_fund", run([args.yagna, "payment", "fund"], timeout=240))
+    def run_retry(name, cmd, timeout=180, attempts=30, delay=2):
+        out = {}
+        for attempt in range(attempts):
+            out = run(cmd, timeout=timeout)
+            if out["rc"] == 0:
+                break
+            if attempt + 1 < attempts:
+                print("GOLEM_RETRY %s attempt=%d rc=%d" % (name, attempt + 1, out["rc"]), flush=True)
+                time.sleep(delay)
+        return record(name, out)
+
+    run_retry("payment_init", [args.yagna, "payment", "init", "--sender"], timeout=120)
+    run_retry("payment_fund", [args.yagna, "payment", "fund"], timeout=240, attempts=4, delay=3)
 
     if key:
         try:
