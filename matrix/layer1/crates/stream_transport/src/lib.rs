@@ -4,7 +4,7 @@
 //! recovers it from any `k` of them, so a loss of 30% or more is not fatal.
 //! `recode` lets a relay mix packets it holds without knowing the payload.
 
-use iroh::{endpoint::presets, Endpoint, EndpointAddr};
+use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode, RelayUrl};
 use rlnc_simdx::{CodedPacket, Decoder, Encoder, Recoder, SimpleRng};
 
 /// One iroh ALPN for the Layer 1 coded stream.
@@ -110,10 +110,20 @@ pub fn drop_packets(packets: Vec<CodedPacket>, loss_pct: u32, k: usize) -> Vec<C
 
 /// Bind a server endpoint for the coded stream (no open inbound ports needed:
 /// iroh uses QUIC hole punching, plus a relay transport when configured).
+/// Pin the N0 relay to use1-1: GitHub runners sometimes pick usw1-1, which
+/// registers the endpoint but drops the QUIC/relay connection.
+fn relay_mode() -> RelayMode {
+    let url: RelayUrl = "https://use1-1.relay.n0.iroh.link./"
+        .parse()
+        .expect("valid N0 relay url");
+    RelayMode::custom([url])
+}
+
 pub async fn bind_server() -> Result<Endpoint, TransportError> {
     // N0 is the documented preset: it configures relay, discovery and the TLS
     // crypto provider that iroh 1.7 needs before a bind.
     Endpoint::builder(presets::N0)
+        .relay_mode(relay_mode())
         .alpns(vec![LAYER1_ALPN.to_vec()])
         .bind()
         .await
@@ -122,7 +132,11 @@ pub async fn bind_server() -> Result<Endpoint, TransportError> {
 
 /// Bind a client endpoint.
 pub async fn bind_client() -> Result<Endpoint, TransportError> {
-    Endpoint::bind(presets::N0).await.map_err(err)
+    Endpoint::builder(presets::N0)
+        .relay_mode(relay_mode())
+        .bind()
+        .await
+        .map_err(err)
 }
 
 pub fn addr_of(endpoint: &Endpoint) -> EndpointAddr {
