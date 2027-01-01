@@ -118,15 +118,19 @@ def find_provider_in_log(log_text, own_id=""):
     return ""
 
 
-async def yapapi_worker(ctx, _data):
-    script = ctx.new_script()
-    script.run("/bin/sh", "-c",
-               "echo golem-live-task-ok; uname -a; cat /etc/alpine-release 2>/dev/null || true")
-    yield script
+async def yapapi_worker(ctx, tasks):
+    async for task in tasks:
+        script = ctx.new_script()
+        future = script.run("/bin/sh", "-c",
+                            "echo golem-live-task-ok; uname -a; cat /etc/alpine-release 2>/dev/null || true")
+        yield script
+        result = await future
+        out = getattr(result, "stdout", None) or str(result)
+        task.accept_result(result=out)
 
 
 async def yapapi_run(budget, payment_network=None, capture=None):
-    from yapapi import Golem, events as yap_events
+    from yapapi import Golem, Task, events as yap_events
     from yapapi.payload import vm
 
     capture = capture if capture is not None else {}
@@ -157,7 +161,7 @@ async def yapapi_run(budget, payment_network=None, capture=None):
     results = []
     async with Golem(**kwargs) as golem:
         payload = vm.repo(image_hash=ALPINE_HASH)
-        async for task in golem.execute_tasks(yapapi_worker, [None], payload=payload,
+        async for task in golem.execute_tasks(yapapi_worker, [Task(data=None)], payload=payload,
                                                timeout=timedelta(seconds=180)):
             results.append({"result": str(task.result), "status": str(task)})
             print("GOLEM_TASK_DONE " + str(task), flush=True)
