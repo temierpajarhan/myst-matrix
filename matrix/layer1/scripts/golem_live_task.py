@@ -160,7 +160,12 @@ async def yapapi_run(budget, payment_network=None, capture=None):
         kwargs["payment_driver"] = "erc20"
     results = []
     async with Golem(**kwargs) as golem:
-        payload = await vm.repo(image_hash=ALPINE_HASH)
+        image_hash = os.environ.get("GOLEM_IMAGE_HASH") or ALPINE_HASH
+        image_url = os.environ.get("GOLEM_IMAGE_URL") or ""
+        if image_url:
+            payload = await vm.repo(image_hash=image_hash, image_url=image_url)
+        else:
+            payload = await vm.repo(image_hash=image_hash)
         async for task in golem.execute_tasks(yapapi_worker, [Task(data=None)], payload=payload,
                                                timeout=timedelta(seconds=180)):
             results.append({"result": str(task.result), "status": str(task)})

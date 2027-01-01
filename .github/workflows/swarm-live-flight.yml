@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: read
   packages: read
 
@@ -584,6 +584,39 @@ jobs:
           "$YAGNA_BIN" --version
           python3 -m pip install --quiet "setuptools<82" yapapi || true
           python3 -c 'import yapapi; print("yapapi", yapapi.__version__)' || true
+
+      - name: Build self-hosted Golem VM image (registry is in maintenance)
+        run: |
+          python3 -m pip install --quiet gvmkit-build
+          mkdir -p "$RUNNER_TEMP/gvmi"
+          cat > "$RUNNER_TEMP/gvmi/Dockerfile" <<'EOF'
+          FROM alpine:3.20
+          VOLUME /golem/input /golem/output
+          WORKDIR /golem/work
+          EOF
+          docker build --platform linux/amd64 -t myst-golem-alpine "$RUNNER_TEMP/gvmi"
+          cd "$RUNNER_TEMP/gvmi"
+          gvmkit-build myst-golem-alpine 2>&1 | tee "$RUNNER_TEMP/gvmi/build.log"
+          GVMI="$(ls -1 "$RUNNER_TEMP/gvmi"/*.gvmi | head -1)"
+          NAME="$(basename "$GVMI")"
+          HASH="$(python3 -c 'import hashlib,sys; print(hashlib.sha3_224(open(sys.argv[1],"rb").read()).hexdigest())' "$GVMI")"
+          echo "GVMI_PATH=$GVMI" >> "$GITHUB_ENV"
+          echo "GOLEM_IMAGE_HASH=$HASH" >> "$GITHUB_ENV"
+          echo "GOLEM_IMAGE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/download/golem-gvmi/${NAME}" >> "$GITHUB_ENV"
+          ls -l "$GVMI"
+          echo "GOLEM_IMAGE_LOCAL_HASH=$HASH"
+          echo "GOLEM_IMAGE_NAME=$NAME"
+
+      - name: Publish GVMI to public release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: golem-gvmi
+          name: Golem VM image (self-hosted for live task)
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          generate_release_notes: false
+          files: ${{ env.GVMI_PATH }}
 
       - name: Start yagna service (headless, log to runner temp)
         run: |
