@@ -116,11 +116,17 @@ function runSwarmTick(state) {
   });
   fs.mkdirSync(LAYER1_DIR, { recursive: true });
   const stateFile = path.join(LAYER1_DIR, `cfc_state-${nodeId}.bin`);
-  const cwasm = path.join(LAYER1_DIR, "cfc_granule.cwasm");
-  const wasm = path.join(LAYER1_DIR, "cfc_granule.wasm");
-  const args = ["--op", "swarm-tick", "--node-id", nodeId, "--input", input, "--state-file", stateFile];
-  if (fs.existsSync(cwasm)) args.push("--cwasm", cwasm);
-  if (fs.existsSync(wasm)) args.push("--wasm", wasm);
+  const bridgeDir = path.dirname(bridge);
+  const cwasm = [path.join(bridgeDir, "cfc_granule.cwasm"),
+                 path.join(LAYER1_DIR, "cfc_granule.cwasm")].find((p) => fs.existsSync(p));
+  const wasm = [path.join(bridgeDir, "cfc_granule.wasm"),
+                path.join(LAYER1_DIR, "cfc_granule.wasm")].find((p) => fs.existsSync(p));
+  const args = ["--op", "swarm-tick", "--node-id", nodeId, "--input", input];
+  // The granule state needs a matching .cwasm; without it run a stateless tick.
+  if (cwasm) {
+    args.push("--state-file", stateFile, "--cwasm", cwasm);
+    if (wasm) args.push("--wasm", wasm);
+  }
   const r = run(bridge, args, { timeout: 30000 });
   state.layer1 = {
     ok: r.ok,

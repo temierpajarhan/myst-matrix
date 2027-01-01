@@ -189,7 +189,8 @@ layer1_download() {
   mkdir -p "$_dir"
   _tgz="/tmp/layer1-release.tar.gz"
   log "downloading layer1 release from $LAYER1_BUNDLE_URL"
-  if curl -fsSL --retry 2 --max-time 180 "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
+  if curl -fsSL --retry 2 --max-time 180 -H "Accept: application/octet-stream" \
+      "$LAYER1_BUNDLE_URL" -o "$_tgz"; then
     _rc=0
   else
     _rc=$?
@@ -202,14 +203,15 @@ layer1_download() {
   else
     rm -f "$_tgz"
     log "WARNING: layer1 release download failed (curl rc=$_rc): $LAYER1_BUNDLE_URL"
-    # Fallback: use the layer1-bin baked into the image (public, token-free).
-    if [ -x /opt/layer1/layer1-bridge ] && [ ! -x "$_dir/layer1-bridge" ]; then
-      cp /opt/layer1/layer1-bridge "$_dir/layer1-bridge" 2>/dev/null || true
-      cp /opt/layer1/cfc_granule.wasm "$_dir/cfc_granule.wasm" 2>/dev/null || true
-      cp /opt/layer1/cfc_granule.cwasm "$_dir/cfc_granule.cwasm" 2>/dev/null || true
-      chmod +x "$_dir/layer1-bridge" 2>/dev/null || true
-      log "layer1 artifacts copied from /opt/layer1 (baked-in fallback)"
-    fi
+  fi
+  # Fallback: use the layer1-bin baked into the image (public, token-free)
+  # when the download failed or the archive did not contain the bridge.
+  if [ -x /opt/layer1/layer1-bridge ] && [ ! -x "$_dir/layer1-bridge" ]; then
+    cp /opt/layer1/layer1-bridge "$_dir/layer1-bridge" 2>/dev/null || true
+    cp /opt/layer1/cfc_granule.wasm "$_dir/cfc_granule.wasm" 2>/dev/null || true
+    cp /opt/layer1/cfc_granule.cwasm "$_dir/cfc_granule.cwasm" 2>/dev/null || true
+    chmod +x "$_dir/layer1-bridge" 2>/dev/null || true
+    log "layer1 artifacts copied from /opt/layer1 (baked-in fallback)"
   fi
 }
 
