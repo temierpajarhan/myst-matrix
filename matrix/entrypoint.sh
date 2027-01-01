@@ -833,11 +833,12 @@ sleep_interruptible() {
   SLEEP_PID=""
 }
 
-# Pre-Handoff Hermes Settle Guard: settle before the host stops when the
-# unsettled balance reached the threshold; always pack fresh myst.db + keystore.
+# Pre-Handoff Hermes Settle Guard: manually claim unsettled earnings from
+# SETTLE_MIN_MYST (0.1 MYST, no protocol minimum) to the beneficiary before
+# the host stops; always pack fresh myst.db + keystore.
 pre_handoff_settle_guard() {
   TEQUILAPI="$TEQUILAPI" TEQUILAPI_USER="${TEQUILAPI_USER:-myst}" TEQUILAPI_PASS="${TEQUILAPI_PASS:-}" \
-  SETTLE_THRESHOLD_MYST="${SETTLE_THRESHOLD_MYST:-5}" python3 - <<'PY'
+  SETTLE_MIN_MYST="${SETTLE_MIN_MYST:-${SETTLE_THRESHOLD_MYST:-0.1}}" python3 - <<'PY'
 import base64, json, os, urllib.request
 base = os.environ.get("TEQUILAPI", "http://127.0.0.1:4050").rstrip("/")
 headers = {}
@@ -845,25 +846,72 @@ pw = os.environ.get("TEQUILAPI_PASS", "")
 if pw:
     token = base64.b64encode((os.environ.get("TEQUILAPI_USER", "myst") + ":" + pw).encode()).decode()
     headers["Authorization"] = "Basic " + token
-threshold = float(os.environ.get("SETTLE_THRESHOLD_MYST", "5"))
-try:
-    req = urllib.request.Request(base + "/transactor/settle/history", headers=headers)
-    with urllib.request.urlopen(req, timeout=4) as r:
-        data = json.loads(r.read() or b"{}")
-except Exception as exc:
-    print(json.dumps({"ok": False, "unsettled": 0.0, "error": str(exc)[:120]}))
+threshold = max(0.0, float(os.environ.get("SETTLE_MIN_MYST", "0.1")))
+def get(path, timeout=4):
+    try:
+        req = urllib.request.Request(base + path, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except Exception:
+        return None
+def amount(value, tokens=None):
+    if isinstance(tokens, dict):
+        if tokens.get("wei") not in (None, ""):
+            return float(tokens["wei"]) / 1e18
+        for key in ("ether", "human", "myst"):
+            if tokens.get(key) not in (None, ""):
+                return float(tokens[key])
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return val / 1e18 if abs(val) >= 1000000.0 else val
+data = get("/transactor/settle/history")
+if data is None:
+    print(json.dumps({"ok": False, "unsettled": 0.0, "threshold": threshold,
+                      "error": "history_unreachable"}))
     raise SystemExit(0)
-entries = data.get("history") if isinstance(data, dict) else data
-unsettled = float(data.get("unsettled", data.get("unsettled_balance", 0.0))) if isinstance(data, dict) else 0.0
-if isinstance(entries, list):
-    for item in entries:
-        if isinstance(item, dict) and str(item.get("status", "")).lower() in ("pending", "unsettled"):
-            unsettled += float(item.get("amount", 0.0) or 0.0)
+entries = data.get("items") or data.get("history") or data.get("data") if isinstance(data, dict) else data
+if not isinstance(entries, list):
+    entries = []
+if isinstance(data, dict) and data.get("unsettled") is not None:
+    unsettled = amount(data.get("unsettled"), data.get("unsettled_tokens"))
+elif isinstance(data, dict) and data.get("unsettled_balance") is not None:
+    unsettled = amount(data.get("unsettled_balance"))
+else:
+    unsettled = 0.0
+for item in entries:
+    if isinstance(item, dict) and str(item.get("status", "")).lower() in ("pending", "unsettled"):
+        unsettled += amount(item.get("amount", 0.0), item.get("amount_tokens"))
+provider_id = os.environ.get("MYST_PROVIDER_ID", "")
+hermes_id = os.environ.get("MYST_HERMES_ID", "")
+if (not isinstance(data, dict) or (data.get("unsettled") is None and data.get("unsettled_balance") is None)):
+    ids = get("/identities")
+    items = ids.get("identities") if isinstance(ids, dict) else ids
+    if isinstance(items, list) and items:
+        first = items[0]
+        pid = first.get("id") if isinstance(first, dict) else first
+        if isinstance(pid, str) and pid:
+            provider_id = provider_id or pid
+            detail = get("/identities/" + pid)
+            if isinstance(detail, dict):
+                provider_id = detail.get("id") or provider_id
+                hermes_id = hermes_id or detail.get("hermes_id") or ""
+                tokens = detail.get("earnings_tokens") or {}
+                if tokens:
+                    unsettled = amount(tokens.get("wei"), tokens)
+                elif detail.get("earnings") is not None:
+                    unsettled = amount(detail.get("earnings"))
 need = unsettled >= threshold
 triggered = False
 if need:
+    body = {"provider_id": provider_id}
+    if hermes_id:
+        body["hermes_id"] = hermes_id
+        body["hermes_ids"] = [hermes_id]
     try:
-        post = urllib.request.Request(base + "/transactor/settle", data=b"{}", method="POST",
+        post = urllib.request.Request(base + "/transactor/settle/async",
+                                      data=json.dumps(body).encode(), method="POST",
                                       headers=dict(headers, **{"Content-Type": "application/json"}))
         with urllib.request.urlopen(post, timeout=10) as resp:
             triggered = 200 <= resp.status < 300
@@ -871,6 +919,8 @@ if need:
         triggered = False
 print(json.dumps({"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
                   "need_settle": need, "triggered": triggered,
+                  "provider_id": provider_id, "hermes_id": hermes_id,
+                  "settle_endpoint": "/transactor/settle/async",
                   "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}))
 PY
 }

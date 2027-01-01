@@ -43,7 +43,10 @@ MYST_SAFE_SERVICES = ("scraping", "data_transfer", "monitoring")
 MYST_EXTRA_SERVICES = ("quic_scraping", "vless", "openvpn")
 MYST_ALL_SERVICES = set(MYST_FULL_SERVICES) | set(MYST_EXTRA_SERVICES)
 DEFAULT_WIREGUARD_MTU = "1280"
-DEFAULT_SETTLE_THRESHOLD_MYST = 5.0
+DEFAULT_SETTLE_MIN_MYST = 0.1
+# Backwards-compatible alias: the old 5 MYST auto-settle level is not a
+# protocol requirement. Manual TequilAPI settle works from 0.1 MYST.
+DEFAULT_SETTLE_THRESHOLD_MYST = DEFAULT_SETTLE_MIN_MYST
 DEFAULT_CONTROL_BUS_FALLBACK = "https://127.0.0.1:443/control"
 DEFAULT_MYST_EXTRA_FLAGS = (
     "--payments.hermes.promise.threshold=0.1",
@@ -154,24 +157,88 @@ def send_control_bus(message: bytes, urls=None, timeout: int = 8) -> dict:
     return {"ok": False, "url": None, "error": last if candidates else "no_fallback"}
 
 
-def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = DEFAULT_SETTLE_THRESHOLD_MYST,
-                             trigger: bool = False, timeout: int = 5) -> dict:
-    """Read /transactor/settle/history before a planned move.
+def _settle_min_myst(env=None) -> float:
+    """Minimum manual settle threshold; protocol has no minimum, 0.1 covers gas."""
+    env = env if env is not None else os.environ
+    raw = env.get("SETTLE_MIN_MYST")
+    if raw is None or str(raw).strip() == "":
+        raw = env.get("SETTLE_THRESHOLD_MYST", str(DEFAULT_SETTLE_MIN_MYST))
+    return max(0.0, _to_float(raw, DEFAULT_SETTLE_MIN_MYST))
 
-    Mysterium settles automatically at 5 MYST (~3.9 after Hermes fees).  When
-    the unsettled balance reaches the threshold, settle is triggered before
-    the old host stops.  Below the threshold the fresh myst.db + keystore are
-    packed atomically, so no share of the promises is lost."""
+
+def _myst_amount(value, tokens=None) -> float:
+    """Convert TequilAPI token values (wei or MYST) to MYST."""
+    if isinstance(tokens, dict):
+        if tokens.get("wei") not in (None, ""):
+            return _to_float(tokens.get("wei"), 0.0) / 1e18
+        for key in ("ether", "human", "myst"):
+            if tokens.get(key) not in (None, ""):
+                return _to_float(tokens.get(key), 0.0)
+    amount = _to_float(value, 0.0)
+    if abs(amount) >= 1_000_000.0:
+        return amount / 1e18
+    return amount
+
+
+def _tequilapi_identity_details(base: str, timeout: int = 5) -> dict:
+    """Read provider_id, hermes_id and unsettled earnings from /identities."""
+    out = {"provider_id": "", "hermes_id": "", "beneficiary": "", "unsettled": None}
+    ids = _tequilapi_json(base, "/identities", timeout=timeout)
+    items = ids.get("identities") if isinstance(ids, dict) else ids
+    if not isinstance(items, list) or not items:
+        return out
+    first = items[0]
+    provider_id = first.get("id") if isinstance(first, dict) else first
+    if not isinstance(provider_id, str) or not provider_id:
+        return out
+    out["provider_id"] = provider_id
+    detail = _tequilapi_json(base, f"/identities/{provider_id}", timeout=timeout)
+    if not isinstance(detail, dict):
+        return out
+    out["provider_id"] = detail.get("id") or provider_id
+    out["hermes_id"] = detail.get("hermes_id") or ""
+    out["beneficiary"] = detail.get("beneficiary") or ""
+    if detail.get("unsettled") is not None:
+        out["unsettled"] = _myst_amount(detail.get("unsettled"), detail.get("unsettled_tokens"))
+    elif detail.get("unsettled_balance") is not None:
+        out["unsettled"] = _myst_amount(detail.get("unsettled_balance"))
+    elif detail.get("earnings_tokens") is not None:
+        tokens = detail.get("earnings_tokens") or {}
+        out["unsettled"] = _myst_amount(tokens.get("wei"), tokens)
+    elif detail.get("earnings") is not None:
+        out["unsettled"] = _myst_amount(detail.get("earnings"))
+    return out
+
+
+def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
+                             trigger: bool = False, timeout: int = 5) -> dict:
+    """Read unsettled earnings and settle before a planned move or on schedule.
+
+    The Mysterium protocol has no minimum payout threshold. Manual TequilAPI
+    settle works from SETTLE_MIN_MYST (default 0.1 MYST, above Polygon gas).
+    When unsettled reaches the threshold, POST /transactor/settle/async is
+    sent to the beneficiary (0xDA22...F095D5). Otherwise the fresh myst.db +
+    keystore are packed atomically, so no share of the promises is lost."""
+    threshold = _settle_min_myst() if threshold is None else float(threshold)
     base = (tequilapi_base or os.environ.get("TEQUILAPI", "http://127.0.0.1:4050")).rstrip("/")
     history = _tequilapi_json(base, "/transactor/settle/history", timeout=timeout)
     if history is None:
-        return {"ok": False, "unsettled": 0.0, "threshold": float(threshold),
+        return {"ok": False, "unsettled": 0.0, "threshold": threshold,
                 "need_settle": False, "triggered": False,
                 "pack_bundle": True, "history_count": 0, "error": "history_unreachable"}
     entries = []
+    unstable_key = None
     if isinstance(history, dict):
-        entries = history.get("history") or history.get("payments") or history.get("data") or []
-        unsettled = _to_float(history.get("unsettled", history.get("unsettled_balance", 0.0)))
+        entries = (history.get("items") or history.get("history") or
+                   history.get("payments") or history.get("data") or [])
+        if history.get("unsettled") is not None:
+            unsettled = _myst_amount(history.get("unsettled"), history.get("unsettled_tokens"))
+            unstable_key = "history.unsettled"
+        elif history.get("unsettled_balance") is not None:
+            unsettled = _myst_amount(history.get("unsettled_balance"))
+            unstable_key = "history.unsettled_balance"
+        else:
+            unsettled = 0.0
     elif isinstance(history, list):
         entries = history
         unsettled = 0.0
@@ -179,20 +246,41 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = DEFAULT_SET
         entries, unsettled = [], 0.0
     for item in entries:
         if isinstance(item, dict) and str(item.get("status", "")).lower() in ("pending", "unsettled"):
-            unsettled += _to_float(item.get("amount", item.get("amount_myst", 0.0)))
-    need = unsettled >= float(threshold)
+            unsettled += _myst_amount(item.get("amount", item.get("amount_myst", 0.0)),
+                                      item.get("amount_tokens"))
+    details = {}
+    if unstable_key is None:
+        details = _tequilapi_identity_details(base, timeout=timeout)
+        if details.get("unsettled") is not None:
+            unsettled = _myst_amount(details.get("unsettled"))
+            unstable_key = "identities.earnings"
+    provider_id = os.environ.get("MYST_PROVIDER_ID", "") or details.get("provider_id", "")
+    hermes_id = os.environ.get("MYST_HERMES_ID", "") or details.get("hermes_id", "")
+    need = unsettled >= threshold
     triggered = False
     if need and trigger:
-        post = urllib.request.Request(base + "/transactor/settle", data=b"{}", method="POST",
+        if not provider_id or not hermes_id:
+            details = details or _tequilapi_identity_details(base, timeout=timeout)
+            provider_id = provider_id or details.get("provider_id", "")
+            hermes_id = hermes_id or details.get("hermes_id", "")
+        body = {"provider_id": provider_id}
+        if hermes_id:
+            body["hermes_id"] = hermes_id
+            body["hermes_ids"] = [hermes_id]
+        post = urllib.request.Request(base + "/transactor/settle/async",
+                                      data=json.dumps(body).encode("utf-8"), method="POST",
                                       headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(post, timeout=timeout) as resp:
                 triggered = 200 <= resp.status < 300
         except Exception:
             triggered = False
-    return {"ok": True, "unsettled": round(unsettled, 9), "threshold": float(threshold),
+    return {"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
             "need_settle": bool(need), "triggered": bool(triggered),
             "pack_bundle": True, "history_count": len(entries),
+            "provider_id": provider_id, "hermes_id": hermes_id,
+            "settle_endpoint": "/transactor/settle/async",
+            "source": unstable_key or "history.entries",
             "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
 
 
@@ -1402,6 +1490,11 @@ class Config:
         self.handoff_lead = int(os.environ.get("HANDOFF_LEAD", "90"))
         self.degraded_seconds = int(os.environ.get("DEGRADED_SECONDS", "600"))
         self.poll_interval = int(os.environ.get("POLL_INTERVAL", "30"))
+        self.settle_min_myst = _settle_min_myst(os.environ)
+        self.settle_interval = int(os.environ.get("SETTLE_INTERVAL", "900"))
+        self.settle_force = str(os.environ.get("SETTLE_FORCE", "0")).strip().lower() in ("1", "true", "yes", "on")
+        self.tequilapi = (os.environ.get("TEQUILAPI") or os.environ.get("SETTLE_TEQUILAPI")
+                          or "http://127.0.0.1:4050").rstrip("/")
         self.ready_timeout = int(os.environ.get("READY_TIMEOUT", "240"))
         self.redis_url = os.environ.get("REDIS_URL", "")
         self.lock_dir = os.environ.get("LOCK_DIR", "/tmp/myst-locks")
@@ -2951,6 +3044,8 @@ class Orchestrator:
         self.slots = [Slot(f"node-{i:02d}") for i in range(1, cfg.slots + 1)]
         self.failure_counts = {}
         self._stop = False
+        self._last_settle_at = 0.0
+        self.settlement_readiness = {}
         self.quota = quota_navigator.default_navigator() if quota_navigator else None
         self._load_state()
 
@@ -2965,7 +3060,48 @@ class Orchestrator:
         kind = self.quota_kind_for_target(slot.target)
         if kind in self.quota.pools:
             self.quota.set_current(kind)
-        return self.quota.cfc_payload(kind)
+        payload = self.quota.cfc_payload(kind)
+        readiness = self.settlement_readiness or {}
+        if readiness:
+            payload["settlement_ready"] = bool(readiness.get("ready"))
+            payload["external_slots_ready"] = bool(
+                readiness.get("external_slots_ready", readiness.get("ready")))
+            payload["confirmed_balance_myst"] = readiness.get("confirmed_balance_myst")
+            payload["settlement_min_myst"] = readiness.get("required_myst")
+        return payload
+
+    def refresh_settlement_readiness(self) -> dict:
+        if treasury is None:
+            return {}
+        try:
+            self.settlement_readiness = treasury.settlement_readiness(
+                tequilapi_base=self.cfg.tequilapi, env=os.environ)
+        except Exception as exc:  # noqa: BLE001 - readiness must not stop the loop
+            log_event("settlement_readiness_error", error=str(exc)[:200])
+            self.settlement_readiness = {"ok": False, "ready": False,
+                                         "external_slots_ready": False,
+                                         "error": str(exc)[:200]}
+        return self.settlement_readiness
+
+    def periodic_settle(self, force: bool = False) -> dict:
+        """Claim unsettled earnings on schedule (or force) from TequilAPI."""
+        now = time.time()
+        interval = max(30, int(self.cfg.settle_interval))
+        if not force and not self.cfg.settle_force and (now - self._last_settle_at) < interval:
+            return {"ok": True, "skipped": True, "reason": "interval"}
+        self._last_settle_at = now
+        try:
+            out = pre_handoff_settle_guard(
+                tequilapi_base=self.cfg.tequilapi, threshold=self.cfg.settle_min_myst,
+                trigger=True, timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            out = {"ok": False, "unsettled": 0.0, "threshold": self.cfg.settle_min_myst,
+                   "need_settle": False, "triggered": False, "pack_bundle": True,
+                   "error": str(exc)[:200]}
+        readiness = self.refresh_settlement_readiness()
+        log_event("periodic_settle", **{k: v for k, v in out.items() if k != "readiness"})
+        out["readiness"] = readiness
+        return out
 
     # ----- state -----
     def _load_state(self):
@@ -3577,6 +3713,10 @@ class Orchestrator:
     def run_once(self):
         for slot in self.slots:
             self.poll_slot(slot)
+        try:
+            self.periodic_settle()
+        except Exception as exc:  # noqa: BLE001 - settle must not break polling
+            log_event("periodic_settle_error", error=str(exc)[:200])
 
     def run_forever(self):
         log_event("orchestrator_start", slots=[s.node_id for s in self.slots], targets=self.cfg.targets)
@@ -3602,6 +3742,8 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="run one poll/start cycle and exit")
     ap.add_argument("--status", action="store_true", help="print persisted slot state")
     ap.add_argument("--handoff", default="", help="force handoff of the given node id to the reserve")
+    ap.add_argument("--settle-now", action="store_true",
+                    help="force a TequilAPI claim of unsettled MYST from the live node")
     ap.add_argument("--probe-only", action="store_true", help="probe the first target and exit")
     ap.add_argument("--zero-flight", action="store_true",
                     help="zero-balance mode: akash-console driver + SDK image, rotate every TRIAL_TTL_SECONDS")
@@ -3636,6 +3778,19 @@ def main() -> int:
     # ~/.env is the operator secret store; repo .env is optional. Existing env wins.
     load_env_file("~/.env")
     load_env_file(os.path.join(os.path.dirname(HERE), ".env"))
+
+    if args.settle_now:
+        teq = (os.environ.get("TEQUILAPI") or os.environ.get("SETTLE_TEQUILAPI")
+               or "http://127.0.0.1:4050")
+        out = pre_handoff_settle_guard(tequilapi_base=teq, threshold=_settle_min_myst(),
+                                       trigger=True, timeout=15)
+        if treasury is not None:
+            try:
+                out["readiness"] = treasury.settlement_readiness(tequilapi_base=teq, env=os.environ)
+            except Exception as exc:  # noqa: BLE001
+                out["readiness"] = {"ok": False, "ready": False, "error": str(exc)[:200]}
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
 
     global REQUIRE_LAYER1
     REQUIRE_LAYER1 = bool(args.require_layer1)

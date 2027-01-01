@@ -115,6 +115,7 @@ jobs:
                 f"flag_mtu_present={'--wireguard.mtu' in open('matrix/entrypoint.sh').read()}")
           guard = orchestrator.pre_handoff_settle_guard(trigger=False, timeout=1)
           print("PRE_HANDOFF_SETTLE_GUARD_OK", f"action={guard.get('action', 'unreachable')}",
+                f"min_myst={orchestrator.DEFAULT_SETTLE_MIN_MYST}",
                 f"pack_bundle={guard.get('pack_bundle')}")
           status = treasury.reinvest_plan(treasury.net_profit(12.5, 4.0)["net_profit_usd"])
           print("TREASURY_OK", f"net_profit=8.5", f"reinvest={status['reinvest_budget_usd']}",

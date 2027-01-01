@@ -198,9 +198,34 @@ async function tick() {
     const planPath = path.join(ROOT, "seed", "quota-seed-plan.json");
     const planAge = fs.existsSync(planPath) ? nowMs - fs.statSync(planPath).mtimeMs : Infinity;
     if (planAge > 60 * 60 * 1000) {
-      const py = `import sys,json,datetime; sys.path.insert(0,'matrix'); from quota_navigator import default_navigator; nav=default_navigator(); plan=nav.serial_seed_plan(['replica-01','replica-02','replica-03'],start=None,threshold=0.5); json.dump({'generated':datetime.datetime.utcnow().isoformat()+'Z','quotas':plan['quotas'],'plan':plan['plan'],'snapshot':nav.snapshot()}, open('${planPath}','w'), indent=2); print('quotas='+str(plan['quotas']))`;
+      const py = `import sys,json,datetime; sys.path.insert(0,'matrix'); from quota_navigator import default_navigator; from treasury import settlement_readiness; nav=default_navigator(); plan=nav.serial_seed_plan(['replica-01','replica-02','replica-03'],start=None,threshold=0.5); ready=settlement_readiness(); json.dump({'generated':datetime.datetime.utcnow().isoformat()+'Z','quotas':plan['quotas'],'plan':plan['plan'],'snapshot':nav.snapshot(),'treasury':ready}, open('${planPath}','w'), indent=2); print('quotas='+str(plan['quotas'])+' ready='+str(ready.get('ready')))`;
       spawn("python3", ["-c", py], { detached: true, stdio: "ignore", cwd: ROOT }).unref();
       appendLog(`[${now()}] tick ${state.tick}: refreshed quota plan (age ${Math.round(planAge/60000)}m)`);
+    }
+    // Periodic / forced TequilAPI claim of unsettled MYST (>= SETTLE_MIN_MYST, default 0.1).
+    const settlePath = path.join(LOOP, "settle-state.json");
+    const settleState = readJson(settlePath, {});
+    const settleAge = nowMs - (settleState.lastRunMs || 0);
+    if (settleAge > (Number(process.env.SETTLE_INTERVAL_SECONDS || 900) * 1000)) {
+      const r = run("python3", ["matrix/orchestrator.py", "--settle-now"], {
+        timeout: 30000,
+        env: { SETTLE_MIN_MYST: process.env.SETTLE_MIN_MYST || "0.1" },
+      });
+      let parsed = null;
+      try { parsed = JSON.parse(r.out || "{}"); } catch {}
+      const rec = {
+        lastRunMs: nowMs,
+        lastRun: now(),
+        ok: r.ok && !!(parsed && parsed.ok),
+        triggered: !!(parsed && parsed.triggered),
+        unsettled: parsed ? parsed.unsettled : null,
+        threshold: parsed ? parsed.threshold : null,
+        action: parsed ? parsed.action : null,
+        readiness: !!(parsed && parsed.readiness && parsed.readiness.ready),
+        error: r.ok ? null : r.err,
+      };
+      writeJson(settlePath, rec);
+      appendLog(`[${now()}] tick ${state.tick}: settle action=${rec.action} unsettled=${rec.unsettled} threshold=${rec.threshold} triggered=${rec.triggered} ready=${rec.readiness}${rec.error ? ` err=${rec.error.slice(0,120)}` : ""}`);
     }
   } catch (e) { appendLog(`[${now()}] tick ${state.tick}: continuous-action err ${String(e).slice(0,120)}`); }
 

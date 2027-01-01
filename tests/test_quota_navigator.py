@@ -119,6 +119,56 @@ class TestTreasury(unittest.TestCase):
         p2 = treasury.net_profit(1.0, 3.0)
         self.assertFalse(p2["profitable"])
 
+    def _mock_json(self, payload):
+        body = json.dumps(payload).encode()
+        cm = MagicMock()
+        cm.__enter__.return_value.read.return_value = body
+        cm.__enter__.return_value.status = 200
+        return cm
+
+    def test_settlement_readiness_confirmed_balance_and_claims(self):
+        history = {"items": [{"tx_hash": "0x71a7439f",
+                              "beneficiary": treasury.BENEFICIARY,
+                              "amount": 90059314995195085,
+                              "settled_at": "2026-12-30T19:45:46Z"}]}
+        with patch("treasury.read_polygon_balance",
+                   return_value={"ok": True, "myst": 0.9477380734384339}), \
+             patch("treasury.urllib.request.urlopen", return_value=self._mock_json(history)):
+            out = treasury.settlement_readiness(tequilapi_base="http://127.0.0.1:4050", env={})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["ready"])
+        self.assertTrue(out["quota_ready"])
+        self.assertTrue(out["external_slots_ready"])
+        self.assertAlmostEqual(out["required_myst"], 0.1)
+        self.assertAlmostEqual(out["baseline_confirmed_myst"], 0.8577)
+        self.assertAlmostEqual(out["fresh_claims_myst"], 0.090059314995195, places=9)
+        self.assertAlmostEqual(out["confirmed_balance_myst"], 0.947759314995195, places=6)
+        self.assertEqual(out["claims"]["fresh_claims"][0]["tx_hash"], "0x71a7439f")
+        self.assertEqual(out["status"], "ready")
+
+    def test_settlement_readiness_uses_baseline_without_rpc(self):
+        history = {"items": [{"tx_hash": "0x71a7439f",
+                              "beneficiary": treasury.BENEFICIARY,
+                              "amount": 90059314995195085,
+                              "settled_at": "2026-12-30T19:45:46Z"}]}
+        with patch("treasury.read_polygon_balance", side_effect=Exception("rpc down")), \
+             patch("treasury.urllib.request.urlopen", return_value=self._mock_json(history)):
+            out = treasury.settlement_readiness(env={})
+        self.assertTrue(out["ready"])
+        self.assertIsNone(out["onchain_balance_myst"])
+        self.assertAlmostEqual(out["confirmed_balance_myst"], 0.947759314995195, places=6)
+
+    def test_treasury_status_exposes_quota_readiness(self):
+        history = {"items": [{"beneficiary": treasury.BENEFICIARY,
+                              "amount": 90059314995195085,
+                              "settled_at": "2026-12-30T19:45:46Z"}]}
+        with patch("treasury.read_polygon_balance",
+                   return_value={"ok": True, "myst": 0.9477380734384339}), \
+             patch("treasury.urllib.request.urlopen", return_value=self._mock_json(history)):
+            out = treasury.treasury_status(env={})
+        self.assertTrue(out["settlement"]["external_slots_ready"])
+        self.assertTrue(out["plan"]["dry_run"])
+
     def test_reinvest_guard_max_pct(self):
         plan = treasury.reinvest_plan(100.0, max_reinvest_pct_value=25.0,
                                       slot_cost_usd=10.0, dry_run=True)
@@ -148,36 +198,83 @@ class TestPreHandoffSettleGuard(unittest.TestCase):
         cm.__enter__.return_value.status = status
         return cm
 
+    def _live_side_effect(self, calls, requests, earnings_wei=270720429085822222):
+        def fake_urlopen(req, timeout=5):
+            url = getattr(req, "full_url", str(req))
+            calls.append(url)
+            requests.append((url, getattr(req, "data", b"")))
+            if "/transactor/settle/history" in url:
+                body = {"items": [{"tx_hash": "0x71a7439f",
+                                   "beneficiary": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
+                                   "amount": 90059314995195085,
+                                   "settled_at": "2026-12-30T19:45:46Z"}]}
+            elif url.endswith("/identities"):
+                body = {"identities": [{"id": "0x6b26f9ed814d678f00cb4d62155978e04c538820"}]}
+            elif "/identities/0x6b26" in url:
+                body = {"id": "0x6b26f9ed814d678f00cb4d62155978e04c538820",
+                        "hermes_id": "0x80Ed28d84792d8b153bf2F25F0C4B7a1381dE4ab",
+                        "earnings": earnings_wei,
+                        "earnings_tokens": {"wei": str(earnings_wei),
+                                           "ether": str(earnings_wei / 1e18),
+                                           "human": "0.27072"}}
+            else:
+                body = {}
+            cm = MagicMock()
+            cm.__enter__.return_value.read.return_value = json.dumps(body).encode()
+            cm.__enter__.return_value.status = 202 if "/settle/async" in url else 200
+            return cm
+        return fake_urlopen
+
+    def test_default_minimum_is_point_one_myst(self):
+        self.assertAlmostEqual(orchestrator.DEFAULT_SETTLE_MIN_MYST, 0.1)
+        self.assertAlmostEqual(orchestrator.DEFAULT_SETTLE_THRESHOLD_MYST, 0.1)
+        self.assertAlmostEqual(orchestrator._settle_min_myst({}), 0.1)
+        self.assertAlmostEqual(orchestrator._settle_min_myst({"SETTLE_MIN_MYST": "0.25"}), 0.25)
+        self.assertAlmostEqual(orchestrator._settle_min_myst({"SETTLE_THRESHOLD_MYST": "0.2"}), 0.2)
+
     def test_below_threshold_packs_myst_db(self):
-        payload = {"history": [{"amount": 0.5, "status": "settled"}], "unsettled": 1.2}
+        payload = {"history": [{"amount": 0.5, "status": "settled"}], "unsettled": 0.05}
         with patch("orchestrator.urllib.request.urlopen",
                    return_value=self._mock_tequilapi(payload)):
             out = orchestrator.pre_handoff_settle_guard(trigger=True)
         self.assertTrue(out["ok"])
+        self.assertAlmostEqual(out["threshold"], 0.1)
         self.assertFalse(out["need_settle"])
         self.assertFalse(out["triggered"])
         self.assertTrue(out["pack_bundle"])
         self.assertEqual(out["action"], "pack_myst_db_below_threshold")
 
     def test_threshold_triggers_settle_before_handoff(self):
-        payload = {"history": [{"amount": 4.1, "status": "pending"}], "unsettled": 1.0}
-        calls = []
-
-        def fake_urlopen(req, timeout=5):
-            url = getattr(req, "full_url", str(req))
-            calls.append(url)
-            cm = MagicMock()
-            body = json.dumps(payload).encode() if "/transactor/settle/history" in url else b"{}"
-            cm.__enter__.return_value.read.return_value = body
-            cm.__enter__.return_value.status = 200
-            return cm
-        with patch("orchestrator.urllib.request.urlopen", side_effect=fake_urlopen):
+        calls, requests = [], []
+        with patch("orchestrator.urllib.request.urlopen",
+                   side_effect=self._live_side_effect(calls, requests)):
             out = orchestrator.pre_handoff_settle_guard(trigger=True)
+        self.assertTrue(out["ok"])
         self.assertTrue(out["need_settle"])
         self.assertTrue(out["triggered"])
+        self.assertAlmostEqual(out["unsettled"], 0.2707204290858222, places=9)
+        self.assertAlmostEqual(out["threshold"], 0.1)
+        self.assertEqual(out["source"], "identities.earnings")
         self.assertEqual(out["action"], "settle_then_pack")
+        self.assertEqual(out["provider_id"], "0x6b26f9ed814d678f00cb4d62155978e04c538820")
+        self.assertEqual(out["hermes_id"], "0x80Ed28d84792d8b153bf2F25F0C4B7a1381dE4ab")
         self.assertTrue(any("/transactor/settle/history" in url for url in calls))
-        self.assertTrue(any(url.endswith("/transactor/settle") for url in calls))
+        settle = [r for r in requests if r[0].endswith("/transactor/settle/async")]
+        self.assertEqual(len(settle), 1)
+        body = json.loads(settle[0][1].decode("utf-8"))
+        self.assertEqual(body["provider_id"], "0x6b26f9ed814d678f00cb4d62155978e04c538820")
+        self.assertEqual(body["hermes_id"], "0x80Ed28d84792d8b153bf2F25F0C4B7a1381dE4ab")
+
+    def test_env_min_threshold_blocks_small_claim(self):
+        calls, requests = [], []
+        with patch.dict(os.environ, {"SETTLE_MIN_MYST": "0.5"}, clear=False), \
+             patch("orchestrator.urllib.request.urlopen",
+                   side_effect=self._live_side_effect(calls, requests)):
+            out = orchestrator.pre_handoff_settle_guard(trigger=True)
+        self.assertAlmostEqual(out["threshold"], 0.5)
+        self.assertFalse(out["need_settle"])
+        self.assertFalse(out["triggered"])
+        self.assertFalse(any(url.endswith("/transactor/settle/async") for url in calls))
 
     def test_unreachable_is_non_fatal(self):
         with patch("orchestrator.urllib.request.urlopen", side_effect=Exception("down")):
