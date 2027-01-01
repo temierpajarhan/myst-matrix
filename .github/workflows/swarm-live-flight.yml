@@ -602,7 +602,7 @@ jobs:
           set +e
           python3 matrix/layer1/scripts/golem_live_task.py \
             --yagna "$YAGNA_BIN" \
-            --log "$HOME/.local/share/yagna/yagna.log" \
+            --log "$HOME/.local/share/yagna/yagna_rCURRENT.log" \
             --out "$RUNNER_TEMP/yagna/golem-report.json"
           RC=$?
           echo "GOLEM_TASK_EXIT=$RC"
