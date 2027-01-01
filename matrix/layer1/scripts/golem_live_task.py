@@ -167,7 +167,7 @@ async def yapapi_run(budget, payment_network=None, capture=None):
         else:
             payload = await vm.repo(image_hash=image_hash)
         async for task in golem.execute_tasks(yapapi_worker, [Task(data=None)], payload=payload,
-                                               timeout=timedelta(seconds=180)):
+                                               timeout=timedelta(minutes=15)):
             results.append({"result": str(task.result), "status": str(task)})
             print("GOLEM_TASK_DONE " + str(task), flush=True)
     capture["events_seen"] = events_seen[-40:]
