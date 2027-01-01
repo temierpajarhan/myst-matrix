@@ -102,6 +102,38 @@ function ensureLayer1() {
   return bridge;
 }
 
+// Live Polygon JSON-RPC probe. RPC_PROXY wins when set; otherwise a free
+// public endpoint. The bridge maps ocean_alive to the CfC rpc_ok input, so a
+// healthy probe is what lets the healthy feed stay in SILENCE.
+function rpcEndpoints() {
+  const list = [];
+  const add = (u) => { if (u && !list.includes(u)) list.push(u); };
+  if (process.env.RPC_PROXY) add(process.env.RPC_PROXY);
+  if (process.env.POLYGON_RPC_URL) add(process.env.POLYGON_RPC_URL);
+  if (process.env.META_ACTOR_URL) add(process.env.META_ACTOR_URL.replace(/\/$/, "") + "/rpc");
+  add("https://polygon-bor-rpc.publicnode.com");
+  add("https://polygon.drpc.org");
+  add("https://1rpc.io/matic");
+  return list;
+}
+
+function probeRpc() {
+  for (const url of rpcEndpoints()) {
+    const started = Date.now();
+    const r = run("curl", ["-sS", "--max-time", "4", "-H", "content-type: application/json",
+      "--data", '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}', url], { timeout: 6000 });
+    const rtt = Date.now() - started;
+    if (!r.ok) continue;
+    try {
+      const parsed = JSON.parse(r.out || "{}");
+      if (parsed && typeof parsed.result === "string" && parsed.result.startsWith("0x")) {
+        return { ok: true, url, rtt_ms: Math.max(1, rtt) };
+      }
+    } catch {}
+  }
+  return { ok: false, url: null, rtt_ms: 1500 };
+}
+
 function runSwarmTick(state) {
   const bridge = ensureLayer1();
   if (!bridge) {
@@ -109,12 +141,13 @@ function runSwarmTick(state) {
     return;
   }
   const nodeId = state.myst?.identity || "local-node";
+  const rpc = probeRpc();
   const input = JSON.stringify({
     myst_quality: state.myst?.identity ? 1 : 0,
     myst_nat: 1,
-    ocean_alive: 0,
-    rpc_rtt_ms: 120,
-    loss_pct: 1,
+    ocean_alive: rpc.ok ? 1 : 0,
+    rpc_rtt_ms: rpc.rtt_ms,
+    loss_pct: rpc.ok ? 1 : 40,
     ttl_left_s: 3600,
   });
   fs.mkdirSync(LAYER1_DIR, { recursive: true });
@@ -136,6 +169,7 @@ function runSwarmTick(state) {
     ranAt: now(),
     bridge,
     stateFile,
+    rpc: { ok: rpc.ok, url: rpc.url, rtt_ms: rpc.rtt_ms },
     output: r.ok ? (r.out || "").slice(0, 300) : null,
     error: r.ok ? null : (r.err || "swarm-tick failed").slice(0, 200),
   };
