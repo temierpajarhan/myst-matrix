@@ -582,7 +582,7 @@ jobs:
           echo "YAGNA_BIN=$YAGNA_BIN" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/yagna" >> "$GITHUB_PATH"
           "$YAGNA_BIN" --version
-          python3 -m pip install --quiet setuptools yapapi || true
+          python3 -m pip install --quiet "setuptools<82" yapapi || true
           python3 -c 'import yapapi; print("yapapi", yapapi.__version__)' || true
 
       - name: Start yagna service (headless, log to runner temp)

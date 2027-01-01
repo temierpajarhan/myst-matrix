@@ -979,11 +979,14 @@ def myst_live_feed(tequilapi_base: str = "", password: str = "",
     out = {"ok": False, "base": base, "balance_myst": balance_myst,
            "treasury_blocks_series": False,
            "payout_address": "0xDA2264cb02D72Bc1b40DC761f5EAd72BA6F095D5",
-           "sessions": 0, "stats": None, "earnings": None, "errors": []}
+           "sessions": 0, "stats": None, "earnings": None, "errors": [],
+           "warnings": []}
+    sessions_items = []
     try:
         data = fetch("/sessions")
         items = data.get("items") if isinstance(data, dict) else data
-        out["sessions"] = len(items or [])
+        sessions_items = items or []
+        out["sessions"] = len(sessions_items)
         out["sessions_raw"] = data
         out["ok"] = True
     except Exception as exc:
@@ -993,7 +996,49 @@ def myst_live_feed(tequilapi_base: str = "", password: str = "",
         day_items = day.get("sessions") if isinstance(day, dict) else day
         out["sessions_1d"] = len(day_items or [])
     except Exception as exc:
-        out["errors"].append("sessions_1d: " + str(exc))
+        # The node can return 500 for the 1d aggregation while /sessions works.
+        # Count local sessions from the last 24 h as a soft fallback.
+        from datetime import datetime, timezone, timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+        count = 0
+        for item in sessions_items:
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("created_at") or item.get("createdAt")
+            try:
+                dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                if dt >= cutoff:
+                    count += 1
+            except Exception:
+                pass
+        out["sessions_1d"] = count
+        out["sessions_1d_fallback"] = "local_sessions_24h"
+        out["warnings"].append("sessions_1d: " + str(exc) + " (fallback local /sessions 24h)")
+    if out.get("balance_myst") is None:
+        try:
+            ids = fetch("/identities")
+            id_list = ids.get("identities") if isinstance(ids, dict) else ids
+            ident = ""
+            if id_list:
+                first = id_list[0]
+                ident = first.get("id", "") if isinstance(first, dict) else str(first)
+            if ident:
+                info = fetch("/identities/" + ident)
+                out["identity_id"] = ident
+                tokens = info.get("balance_tokens") if isinstance(info, dict) else None
+                val = None
+                if isinstance(tokens, dict):
+                    raw = tokens.get("ether")
+                    if raw not in (None, ""):
+                        try:
+                            val = float(raw)
+                        except Exception:
+                            val = None
+                if val is None and isinstance(info, dict) and isinstance(info.get("balance"), (int, float)):
+                    val = float(info["balance"])
+                out["balance_myst"] = val
+        except Exception as exc:
+            out["warnings"].append("balance_myst: " + str(exc))
     try:
         out["stats"] = fetch("/sessions/stats-aggregated")
         out["ok"] = True
