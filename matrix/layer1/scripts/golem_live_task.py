@@ -16,6 +16,7 @@ report is always written so the workflow can publish the facts.
 import argparse
 import asyncio
 import json
+from datetime import timedelta
 import os
 import re
 import shutil
@@ -70,7 +71,11 @@ def list_offers(key):
     seen = set()
     out = []
     for offer in items:
+        if not isinstance(offer, dict):
+            continue
         prov = offer.get("providerId") or offer.get("provider_id")
+        if not prov and isinstance(offer.get("provider"), dict):
+            prov = offer["provider"].get("id")
         oid = offer.get("offer_id") or offer.get("id")
         if not prov or (prov, oid) in seen:
             continue
@@ -117,11 +122,32 @@ async def yapapi_worker(ctx, _data):
     yield script
 
 
-async def yapapi_run(budget, payment_network=None):
-    from yapapi import Golem
+async def yapapi_run(budget, payment_network=None, capture=None):
+    from yapapi import Golem, events as yap_events
     from yapapi.payload import vm
 
-    kwargs = {"budget": budget, "subnet_tag": "public"}
+    capture = capture if capture is not None else {}
+    events_seen = []
+
+    def on_event(event):
+        name = type(event).__name__
+        events_seen.append(name)
+        try:
+            prov = getattr(event, "provider_id", None)
+            agrid = getattr(event, "agreement_id", None)
+            if prov and not capture.get("provider_id"):
+                capture["provider_id"] = str(prov)
+            if agrid and not capture.get("agreement_id"):
+                capture["agreement_id"] = str(agrid)
+            if isinstance(event, yap_events.TaskFinished) and not capture.get("provider_id"):
+                ag = getattr(event, "agreement", None)
+                if ag is not None:
+                    capture["agreement_id"] = capture.get("agreement_id") or str(getattr(ag, "id", "") or "")
+        except Exception:
+            pass
+        print("YAPAPI_EVENT " + name, flush=True)
+
+    kwargs = {"budget": budget, "subnet_tag": "public", "event_consumer": on_event}
     if payment_network:
         kwargs["payment_network"] = payment_network
         kwargs["payment_driver"] = "erc20"
@@ -129,9 +155,10 @@ async def yapapi_run(budget, payment_network=None):
     async with Golem(**kwargs) as golem:
         payload = vm.repo(image_hash=ALPINE_HASH)
         async for task in golem.execute_tasks(yapapi_worker, [None], payload=payload,
-                                               timeout=120):
+                                               timeout=timedelta(seconds=180)):
             results.append({"result": str(task.result), "status": str(task)})
             print("GOLEM_TASK_DONE " + str(task), flush=True)
+    capture["events_seen"] = events_seen[-40:]
     return results
 
 
@@ -234,7 +261,14 @@ def main() -> int:
                     report["network"] = net
                     os.environ["YA_PAYMENT_NETWORK"] = net
                     os.environ["YA_PAYMENT_DRIVER"] = "erc20"
-                    report["task"] = asyncio.run(yapapi_run(args.budget, net))
+                    capture = {}
+                    report["task"] = asyncio.run(yapapi_run(args.budget, net, capture))
+                    if capture.get("provider_id"):
+                        report["provider_id"] = capture["provider_id"]
+                    if capture.get("agreement_id"):
+                        report["agreement_id"] = capture["agreement_id"]
+                    if capture.get("events_seen"):
+                        report["yapapi_events"] = capture["events_seen"]
                     report["errors"] = [e for e in report["errors"] if not e.startswith("yapapi")]
                     break
                 except Exception as exc:
@@ -249,7 +283,7 @@ def main() -> int:
             fh.write(log_text)
     agreement = find_agreement_id(log_text, report["yagna_id"])
     provider = find_provider_in_log(log_text, report["yagna_id"])
-    if agreement:
+    if agreement and not report["agreement_id"]:
         report["agreement_id"] = agreement
     if provider and not report["provider_id"]:
         report["provider_id"] = provider
