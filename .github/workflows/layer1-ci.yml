@@ -285,6 +285,85 @@ jobs:
           path: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz
           if-no-files-found: error
 
+  layert1-macos:
+    name: Layer 1 native macOS arm64 bridge + granule
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: matrix/layer1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, >= 1.91 for iroh 1.7)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: matrix/layer1 -> target
+
+      - name: Build native macOS arm64 bridge
+        run: |
+          cargo build --release -p bridge_cli
+          test -x target/release/layer1-bridge
+          file target/release/layer1-bridge
+
+      - name: Build cfc_granule.wasm and precompile .cwasm
+        run: |
+          cargo build -p cfc_granule --target wasm32-unknown-unknown --release --no-default-features
+          WASM="target/wasm32-unknown-unknown/release/cfc_granule.wasm"
+          test -s "$WASM"
+          ./target/release/layer1-bridge --op granule-cwasm --file "$WASM" --out target/release/cfc_granule.cwasm
+          test -s target/release/cfc_granule.cwasm
+
+      - name: Smoke-test macos bridge swarm-tick
+        run: |
+          ./target/release/layer1-bridge --op swarm-tick \
+            --input '{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":3600}' \
+            --node-id node-01 \
+            --state-file "$RUNNER_TEMP/macos_state.bin" \
+            --cwasm target/release/cfc_granule.cwasm \
+            --wasm target/wasm32-unknown-unknown/release/cfc_granule.wasm
+          test -s "$RUNNER_TEMP/macos_state.bin"
+
+      - name: Package macOS arm64 release bundle
+        run: |
+          BUNDLE="$RUNNER_TEMP/layer1-release-macos-arm64.tar.gz"
+          cp target/release/layer1-bridge "$RUNNER_TEMP/layer1-bridge"
+          cp target/release/cfc_granule.cwasm "$RUNNER_TEMP/cfc_granule.cwasm"
+          cp target/wasm32-unknown-unknown/release/cfc_granule.wasm "$RUNNER_TEMP/cfc_granule.wasm"
+          tar -C "$RUNNER_TEMP" -czf "$BUNDLE" layer1-bridge cfc_granule.cwasm cfc_granule.wasm
+          ls -l "$BUNDLE"
+          sha256sum "$BUNDLE"
+
+      - name: Upload macOS arm64 release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer1-release-macos-arm64
+          path: ${{ runner.temp }}/layer1-release-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  publish-layer1-release:
+    name: Publish pre-release layer1-latest (linux + macOS)
+    runs-on: ubuntu-latest
+    needs: [layert1, layert1-macos]
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: layer1-release-linux-amd64
+          path: ${{ runner.temp }}/release
+
+      - name: Download macOS release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: layer1-release-macos-arm64
+          path: ${{ runner.temp }}/release
+
       - name: Publish pre-release layer1-latest
         uses: softprops/action-gh-release@v2
         with:
@@ -297,8 +376,11 @@ jobs:
           body: |
             Rolling pre-release of the Layer 1 branch: `layer1-bridge` plus the
             portable `cfc_granule.wasm` and the precompiled `cfc_granule.cwasm`
-            (rebuilt in RAM on another CPU from the wasm).
-          files: ${{ runner.temp }}/layer1-release-linux-amd64.tar.gz
+            (rebuilt in RAM on another CPU from the wasm), for Linux x86_64
+            (musl) and macOS arm64.
+          files: |
+            ${{ runner.temp }}/release/layer1-release-linux-amd64.tar.gz
+            ${{ runner.temp }}/release/layer1-release-macos-arm64.tar.gz
 
   publish-layer1-bin:
     name: Publish public layer1-bin image (token-free)

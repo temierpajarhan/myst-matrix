@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tests for QuotaNavigator, Phala driver, treasury and Pre-Handoff Settle Guard."""
+import io
 import json
 import os
 import stat
+import urllib.error
 import sys
 import tempfile
 import unittest
@@ -232,6 +234,15 @@ class TestPreHandoffSettleGuard(unittest.TestCase):
         self.assertAlmostEqual(orchestrator._settle_min_myst({"SETTLE_MIN_MYST": "0.25"}), 0.25)
         self.assertAlmostEqual(orchestrator._settle_min_myst({"SETTLE_THRESHOLD_MYST": "0.2"}), 0.2)
 
+    def test_periodic_threshold_is_one_myst_and_interval_12h(self):
+        self.assertAlmostEqual(orchestrator.DEFAULT_PERIODIC_SETTLE_MIN_MYST, 1.0)
+        self.assertEqual(orchestrator.DEFAULT_SETTLE_INTERVAL, 43200)
+        self.assertAlmostEqual(orchestrator._periodic_settle_min_myst({}), 1.0)
+        self.assertAlmostEqual(
+            orchestrator._periodic_settle_min_myst({"PERIODIC_SETTLE_MIN_MYST": "2.5"}), 2.5)
+        # Manual / Pre-Handoff threshold stays at 0.1 MYST.
+        self.assertAlmostEqual(orchestrator._settle_min_myst({}), 0.1)
+
     def test_below_threshold_packs_myst_db(self):
         payload = {"history": [{"amount": 0.5, "status": "settled"}], "unsettled": 0.05}
         with patch("orchestrator.urllib.request.urlopen",
@@ -263,7 +274,37 @@ class TestPreHandoffSettleGuard(unittest.TestCase):
         self.assertEqual(len(settle), 1)
         body = json.loads(settle[0][1].decode("utf-8"))
         self.assertEqual(body["provider_id"], "0x6b26f9ed814d678f00cb4d62155978e04c538820")
-        self.assertEqual(body["hermes_id"], "0x80Ed28d84792d8b153bf2F25F0C4B7a1381dE4ab")
+        # myst 1.43.10 SettleRequest: hermes_ids is an array; scalar is deprecated.
+        self.assertEqual(body["hermes_ids"], ["0x80Ed28d84792d8b153bf2F25F0C4B7a1381dE4ab"])
+        self.assertNotIn("hermes_id", body)
+        self.assertEqual(out["post_status"], 202)
+
+    def test_sync_check_surfaces_transactor_error(self):
+        base = self._live_side_effect([], [])
+
+        def with_sync_error(req, timeout=5):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/transactor/settle/sync"):
+                raise urllib.error.HTTPError(
+                    url, 500, "Internal Server Error", {},
+                    io.BytesIO(b'{"message":"could not estimate gas: arithmetic underflow or overflow"}'))
+            return base(req, timeout=timeout)
+
+        with patch("orchestrator.urllib.request.urlopen", side_effect=with_sync_error):
+            out = orchestrator.pre_handoff_settle_guard(trigger=True, sync_check=True)
+        self.assertTrue(out["triggered"])
+        self.assertEqual(out["post_status"], 202)
+        self.assertTrue(out["sync_checked"])
+        self.assertFalse(out["sync_ok"])
+        self.assertEqual(out["sync_status"], 500)
+        self.assertIn("arithmetic underflow", out["sync_body"])
+
+    def test_loop_rotates_logs_and_runs_swarm_tick(self):
+        with open(os.path.join(ROOT, "loop", "infinite-loop.mjs"), encoding="utf-8") as fh:
+            src = fh.read()
+        for token in ("MAX_LOG_BYTES", "rotateLoopLogs", "swarm-tick",
+                      "PERIODIC_SETTLE_MIN_MYST", "43200"):
+            self.assertIn(token, src)
 
     def test_env_min_threshold_blocks_small_claim(self):
         calls, requests = [], []

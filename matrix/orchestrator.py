@@ -44,6 +44,9 @@ MYST_EXTRA_SERVICES = ("quic_scraping", "vless", "openvpn")
 MYST_ALL_SERVICES = set(MYST_FULL_SERVICES) | set(MYST_EXTRA_SERVICES)
 DEFAULT_WIREGUARD_MTU = "1280"
 DEFAULT_SETTLE_MIN_MYST = 0.1
+# Background settle on a long-lived node must not burn gas on micro-claims.
+DEFAULT_PERIODIC_SETTLE_MIN_MYST = 1.0
+DEFAULT_SETTLE_INTERVAL = 43200
 # Backwards-compatible alias: the old 5 MYST auto-settle level is not a
 # protocol requirement. Manual TequilAPI settle works from 0.1 MYST.
 DEFAULT_SETTLE_THRESHOLD_MYST = DEFAULT_SETTLE_MIN_MYST
@@ -166,6 +169,15 @@ def _settle_min_myst(env=None) -> float:
     return max(0.0, _to_float(raw, DEFAULT_SETTLE_MIN_MYST))
 
 
+def _periodic_settle_min_myst(env=None) -> float:
+    """Minimum background settle threshold on a long-lived node (default 1.0)."""
+    env = env if env is not None else os.environ
+    raw = env.get("PERIODIC_SETTLE_MIN_MYST")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_PERIODIC_SETTLE_MIN_MYST
+    return max(0.0, _to_float(raw, DEFAULT_PERIODIC_SETTLE_MIN_MYST))
+
+
 def _myst_amount(value, tokens=None) -> float:
     """Convert TequilAPI token values (wei or MYST) to MYST."""
     if isinstance(tokens, dict):
@@ -210,8 +222,30 @@ def _tequilapi_identity_details(base: str, timeout: int = 5) -> dict:
     return out
 
 
+def _post_settle(base: str, path: str, body: dict, timeout: int = 5) -> dict:
+    """POST one settle request and keep the HTTP status and body text."""
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode("utf-8"),
+                                 method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read() if hasattr(resp, "read") else b""
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+            return {"ok": 200 <= int(resp.status) < 300, "status": int(resp.status),
+                    "body": text[:400], "error": ""}
+    except urllib.error.HTTPError as exc:
+        try:
+            text = exc.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - keep the status even without a body
+            text = ""
+        return {"ok": False, "status": int(exc.code), "body": text[:400],
+                "error": f"HTTP {exc.code}: {text[:300]}"}
+    except Exception as exc:  # noqa: BLE001 - network error must not crash the guard
+        return {"ok": False, "status": 0, "body": "", "error": str(exc)[:300]}
+
+
 def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
-                             trigger: bool = False, timeout: int = 5) -> dict:
+                             trigger: bool = False, timeout: int = 5,
+                             sync_check: bool = False) -> dict:
     """Read unsettled earnings and settle before a planned move or on schedule.
 
     The Mysterium protocol has no minimum payout threshold. Manual TequilAPI
@@ -258,30 +292,43 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
     hermes_id = os.environ.get("MYST_HERMES_ID", "") or details.get("hermes_id", "")
     need = unsettled >= threshold
     triggered = False
+    post_status = 0
+    post_body = ""
+    sync_result = None
     if need and trigger:
         if not provider_id or not hermes_id:
             details = details or _tequilapi_identity_details(base, timeout=timeout)
             provider_id = provider_id or details.get("provider_id", "")
             hermes_id = hermes_id or details.get("hermes_id", "")
+        # myst 1.43.10 SettleRequest: provider_id + hermes_ids array
+        # (the old scalar hermes_id field is deprecated).
         body = {"provider_id": provider_id}
         if hermes_id:
-            body["hermes_id"] = hermes_id
             body["hermes_ids"] = [hermes_id]
-        post = urllib.request.Request(base + "/transactor/settle/async",
-                                      data=json.dumps(body).encode("utf-8"), method="POST",
-                                      headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(post, timeout=timeout) as resp:
-                triggered = 200 <= resp.status < 300
-        except Exception:
-            triggered = False
-    return {"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
-            "need_settle": bool(need), "triggered": bool(triggered),
-            "pack_bundle": True, "history_count": len(entries),
-            "provider_id": provider_id, "hermes_id": hermes_id,
-            "settle_endpoint": "/transactor/settle/async",
-            "source": unstable_key or "history.entries",
-            "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
+        posted = _post_settle(base, "/transactor/settle/async", body, timeout=timeout)
+        triggered = bool(posted["ok"])
+        post_status = posted["status"]
+        post_body = posted["body"] or posted["error"]
+        if sync_check:
+            # A 202 from async hides transactor errors; sync returns the
+            # explicit 200/500 result for the same provider and hermes.
+            sync_result = _post_settle(base, "/transactor/settle/sync", body, timeout=timeout)
+    out = {"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
+           "need_settle": bool(need), "triggered": bool(triggered),
+           "post_status": post_status, "post_body": post_body[:300],
+           "pack_bundle": True, "history_count": len(entries),
+           "provider_id": provider_id, "hermes_id": hermes_id,
+           "settle_endpoint": "/transactor/settle/async",
+           "source": unstable_key or "history.entries",
+           "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
+    if sync_result is not None:
+        out["sync_checked"] = True
+        out["sync_ok"] = bool(sync_result["ok"])
+        out["sync_status"] = sync_result["status"]
+        out["sync_body"] = (sync_result["body"] or sync_result["error"])[:300]
+        if sync_result["error"]:
+            out["sync_error"] = sync_result["error"][:300]
+    return out
 
 
 def veilid_route(payload: bytes, api_url: str = "", timeout: int = 5) -> dict:
@@ -1491,7 +1538,8 @@ class Config:
         self.degraded_seconds = int(os.environ.get("DEGRADED_SECONDS", "600"))
         self.poll_interval = int(os.environ.get("POLL_INTERVAL", "30"))
         self.settle_min_myst = _settle_min_myst(os.environ)
-        self.settle_interval = int(os.environ.get("SETTLE_INTERVAL", "900"))
+        self.periodic_settle_min_myst = _periodic_settle_min_myst(os.environ)
+        self.settle_interval = int(os.environ.get("SETTLE_INTERVAL", str(DEFAULT_SETTLE_INTERVAL)))
         self.settle_force = str(os.environ.get("SETTLE_FORCE", "0")).strip().lower() in ("1", "true", "yes", "on")
         self.tequilapi = (os.environ.get("TEQUILAPI") or os.environ.get("SETTLE_TEQUILAPI")
                           or "http://127.0.0.1:4050").rstrip("/")
@@ -3092,10 +3140,10 @@ class Orchestrator:
         self._last_settle_at = now
         try:
             out = pre_handoff_settle_guard(
-                tequilapi_base=self.cfg.tequilapi, threshold=self.cfg.settle_min_myst,
+                tequilapi_base=self.cfg.tequilapi, threshold=self.cfg.periodic_settle_min_myst,
                 trigger=True, timeout=10)
         except Exception as exc:  # noqa: BLE001
-            out = {"ok": False, "unsettled": 0.0, "threshold": self.cfg.settle_min_myst,
+            out = {"ok": False, "unsettled": 0.0, "threshold": self.cfg.periodic_settle_min_myst,
                    "need_settle": False, "triggered": False, "pack_bundle": True,
                    "error": str(exc)[:200]}
         readiness = self.refresh_settlement_readiness()
@@ -3783,7 +3831,7 @@ def main() -> int:
         teq = (os.environ.get("TEQUILAPI") or os.environ.get("SETTLE_TEQUILAPI")
                or "http://127.0.0.1:4050")
         out = pre_handoff_settle_guard(tequilapi_base=teq, threshold=_settle_min_myst(),
-                                       trigger=True, timeout=15)
+                                       trigger=True, timeout=15, sync_check=True)
         if treasury is not None:
             try:
                 out["readiness"] = treasury.settlement_readiness(tequilapi_base=teq, env=os.environ)

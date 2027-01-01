@@ -904,21 +904,34 @@ if (not isinstance(data, dict) or (data.get("unsettled") is None and data.get("u
                     unsettled = amount(detail.get("earnings"))
 need = unsettled >= threshold
 triggered = False
+post_status = 0
+post_body = ""
 if need:
+    # myst 1.43.10 SettleRequest: provider_id + hermes_ids array
+    # (the old scalar hermes_id field is deprecated).
     body = {"provider_id": provider_id}
     if hermes_id:
-        body["hermes_id"] = hermes_id
         body["hermes_ids"] = [hermes_id]
     try:
         post = urllib.request.Request(base + "/transactor/settle/async",
                                       data=json.dumps(body).encode(), method="POST",
                                       headers=dict(headers, **{"Content-Type": "application/json"}))
         with urllib.request.urlopen(post, timeout=10) as resp:
+            post_status = resp.status
             triggered = 200 <= resp.status < 300
-    except Exception:
-        triggered = False
+            raw = resp.read() if hasattr(resp, "read") else b""
+            post_body = raw.decode("utf-8", "replace")[:300] if isinstance(raw, (bytes, bytearray)) else str(raw or "")[:300]
+    except urllib.error.HTTPError as exc:
+        post_status = exc.code
+        try:
+            post_body = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            post_body = ""
+    except Exception as exc:
+        post_body = str(exc)[:300]
 print(json.dumps({"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
                   "need_settle": need, "triggered": triggered,
+                  "post_status": post_status, "post_body": post_body,
                   "provider_id": provider_id, "hermes_id": hermes_id,
                   "settle_endpoint": "/transactor/settle/async",
                   "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}))

@@ -110,13 +110,21 @@ pub fn drop_packets(packets: Vec<CodedPacket>, loss_pct: u32, k: usize) -> Vec<C
 
 /// Bind a server endpoint for the coded stream (no open inbound ports needed:
 /// iroh uses QUIC hole punching, plus a relay transport when configured).
-/// Pin the N0 relay to use1-1: GitHub runners sometimes pick usw1-1, which
-/// registers the endpoint but drops the QUIC/relay connection.
+/// Multi-relay fallback with every N0 production relay (same set as
+/// `presets::N0`): use1-1 is preferred, then euc1-1, usw1-1 and aps1-1.
+/// GitHub runners sometimes drop the usw1-1 relay, so a single relay is
+/// not enough; iroh switches to another relay from the map on failure.
 fn relay_mode() -> RelayMode {
-    let url: RelayUrl = "https://use1-1.relay.n0.iroh.link./"
-        .parse()
-        .expect("valid N0 relay url");
-    RelayMode::custom([url])
+    let urls = [
+        "https://use1-1.relay.n0.iroh.link./",
+        "https://euc1-1.relay.n0.iroh.link./",
+        "https://usw1-1.relay.n0.iroh.link./",
+        "https://aps1-1.relay.n0.iroh.link./",
+    ];
+    RelayMode::custom(urls.iter().map(|raw| {
+        raw.parse::<RelayUrl>()
+            .expect("valid N0 relay url")
+    }))
 }
 
 pub async fn bind_server() -> Result<Endpoint, TransportError> {

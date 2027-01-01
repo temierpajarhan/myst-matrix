@@ -12,6 +12,8 @@ const ACTIVITY = path.join(LOOP, "activity.log");
 const NEXT_FILE = path.join(LOOP, "NEXT.md");
 const QUEUE_FILE = path.join(LOOP, "queue.json");
 const PASSPHRASE_FILE = path.join(process.env.HOME || "", ".radicle-passphrase");
+const LAYER1_DIR = path.join(LOOP, "layer1");
+const MAX_LOG_BYTES = 10 * 1024 * 1024;
 
 fs.mkdirSync(LOOP, { recursive: true });
 
@@ -29,6 +31,109 @@ function appendLog(line) {
   fs.appendFileSync(ACTIVITY, line + "\n");
 }
 
+// Hard log limit: 10 MB per file. launchd keeps stdout/stderr open, so those
+// are truncated in place; plain append logs rotate to one .1 archive.
+function rotateLog(file, maxBytes = MAX_LOG_BYTES) {
+  try {
+    if (!fs.existsSync(file)) return;
+    if (fs.statSync(file).size <= maxBytes) return;
+    const base = path.basename(file);
+    if (base === "stdout.log" || base === "stderr.log") {
+      fs.truncateSync(file, 0);
+    } else {
+      try { fs.renameSync(file, file + ".1"); } catch { fs.truncateSync(file, 0); }
+      fs.writeFileSync(file, "");
+    }
+  } catch {}
+}
+
+function rotateLoopLogs() {
+  for (const name of ["activity.log", "seed-replicator.log", "stdout.log", "stderr.log"]) {
+    rotateLog(path.join(LOOP, name));
+  }
+  // Keep at most one rotated archive for the append logs.
+  for (const name of ["activity.log.1", "seed-replicator.log.1"]) {
+    const p = path.join(LOOP, name);
+    try { if (fs.existsSync(p) && fs.statSync(p).size > MAX_LOG_BYTES) fs.truncateSync(p, 0); } catch {}
+  }
+}
+
+function layer1PlatformAsset() {
+  if (process.platform === "darwin" && process.arch === "arm64") return "layer1-release-macos-arm64.tar.gz";
+  if (process.platform === "darwin") return "layer1-release-macos-x64.tar.gz";
+  if (process.platform === "linux" && process.arch === "x64") return "layer1-release-linux-amd64.tar.gz";
+  return null;
+}
+
+function findLayer1Bridge() {
+  const candidates = [
+    process.env.LAYER1_BRIDGE,
+    path.join(ROOT, "matrix", "layer1", "target", "release", "layer1-bridge"),
+    path.join(ROOT, "matrix", "layer1", "target", "aarch64-apple-darwin", "release", "layer1-bridge"),
+    path.join(LAYER1_DIR, "layer1-bridge"),
+    "/opt/layer1/layer1-bridge",
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) { fs.accessSync(p, fs.constants.X_OK); return p; }
+    } catch {}
+  }
+  return null;
+}
+
+function ensureLayer1() {
+  let bridge = findLayer1Bridge();
+  if (bridge) return bridge;
+  const asset = layer1PlatformAsset();
+  if (!asset) return null;
+  fs.mkdirSync(LAYER1_DIR, { recursive: true });
+  const repo = process.env.LAYER1_RELEASE_REPO || "temierpajarhan/myst-matrix";
+  const url = `https://github.com/${repo}/releases/download/layer1-latest/${asset}`;
+  const tgz = path.join(LAYER1_DIR, asset);
+  const dl = run("curl", ["-fsSL", "--retry", "2", "--max-time", "180", url, "-o", tgz], { timeout: 200000 });
+  if (!dl.ok) return null;
+  run("tar", ["-C", LAYER1_DIR, "-xzf", tgz], { timeout: 60000 });
+  try { fs.unlinkSync(tgz); } catch {}
+  try { fs.chmodSync(path.join(LAYER1_DIR, "layer1-bridge"), 0o755); } catch {}
+  bridge = findLayer1Bridge();
+  return bridge;
+}
+
+function runSwarmTick(state) {
+  const bridge = ensureLayer1();
+  if (!bridge) {
+    state.layer1 = { ok: false, ranAt: now(), error: "layer1-bridge unavailable for this platform" };
+    return;
+  }
+  const nodeId = state.myst?.identity || "local-node";
+  const input = JSON.stringify({
+    myst_quality: state.myst?.identity ? 1 : 0,
+    myst_nat: 1,
+    ocean_alive: 0,
+    rpc_rtt_ms: 120,
+    loss_pct: 1,
+    ttl_left_s: 3600,
+  });
+  fs.mkdirSync(LAYER1_DIR, { recursive: true });
+  const stateFile = path.join(LAYER1_DIR, `cfc_state-${nodeId}.bin`);
+  const cwasm = path.join(LAYER1_DIR, "cfc_granule.cwasm");
+  const wasm = path.join(LAYER1_DIR, "cfc_granule.wasm");
+  const args = ["--op", "swarm-tick", "--node-id", nodeId, "--input", input, "--state-file", stateFile];
+  if (fs.existsSync(cwasm)) args.push("--cwasm", cwasm);
+  if (fs.existsSync(wasm)) args.push("--wasm", wasm);
+  const r = run(bridge, args, { timeout: 30000 });
+  state.layer1 = {
+    ok: r.ok,
+    ranAt: now(),
+    bridge,
+    stateFile,
+    output: r.ok ? (r.out || "").slice(0, 300) : null,
+    error: r.ok ? null : (r.err || "swarm-tick failed").slice(0, 200),
+  };
+  if (r.ok) appendLog(`[${now()}] tick ${state.tick}: swarm-tick ok state=${path.basename(stateFile)} out=${(r.out || "").slice(0, 120)}`);
+  else appendLog(`[${now()}] tick ${state.tick}: swarm-tick failed: ${String(r.err || "").slice(0, 160)}`);
+}
+
 function run(cmd, args, opts = {}) {
   try {
     const out = execFileSync(cmd, args, {
@@ -40,7 +145,11 @@ function run(cmd, args, opts = {}) {
     });
     return { ok: true, out: (out || "").trim() };
   } catch (e) {
-    return { ok: false, err: (e && (e.stderr || e.message) || "").toString().trim().slice(0, 300) };
+    return {
+      ok: false,
+      out: (e && e.stdout ? e.stdout.toString() : "").trim(),
+      err: (e && (e.stderr || e.message) || "").toString().trim().slice(0, 300),
+    };
   }
 }
 
@@ -85,6 +194,7 @@ async function tick() {
   const state = readJson(STATE_FILE, { tick: 0, radicle: {} });
   state.tick = (state.tick || 0) + 1;
   state.lastTick = now();
+  rotateLoopLogs();
 
   // Myst node health
   const nodeui = await httpGet("http://127.0.0.1:4449/");
@@ -177,6 +287,9 @@ async function tick() {
     appendLog(`[${now()}] tick ${state.tick}: exception ${String(e).slice(0, 200)}`);
   }
 
+  // Real Layer 1 swarm-tick (native bridge on this host, downloaded if missing).
+  try { runSwarmTick(state); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: swarm-tick err ${String(e).slice(0, 120)}`); }
+
   // Continuous action: keep seeding/verification fresh without stalling the tick.
   try {
     const nowMs = Date.now();
@@ -202,14 +315,18 @@ async function tick() {
       spawn("python3", ["-c", py], { detached: true, stdio: "ignore", cwd: ROOT }).unref();
       appendLog(`[${now()}] tick ${state.tick}: refreshed quota plan (age ${Math.round(planAge/60000)}m)`);
     }
-    // Periodic / forced TequilAPI claim of unsettled MYST (>= SETTLE_MIN_MYST, default 0.1).
+    // Periodic background settle on the long-lived node: higher threshold and
+    // 12h interval by default so gas is not spent on micro-claims. The 0.1
+    // SETTLE_MIN_MYST stays for Pre-Handoff Settle Guard and manual --settle-now.
     const settlePath = path.join(LOOP, "settle-state.json");
     const settleState = readJson(settlePath, {});
     const settleAge = nowMs - (settleState.lastRunMs || 0);
-    if (settleAge > (Number(process.env.SETTLE_INTERVAL_SECONDS || 900) * 1000)) {
+    const periodicMin = process.env.PERIODIC_SETTLE_MIN_MYST || "1.0";
+    const settleIntervalSec = Number(process.env.SETTLE_INTERVAL_SECONDS || process.env.SETTLE_INTERVAL || 43200);
+    if (settleAge > (settleIntervalSec * 1000)) {
       const r = run("python3", ["matrix/orchestrator.py", "--settle-now"], {
-        timeout: 30000,
-        env: { SETTLE_MIN_MYST: process.env.SETTLE_MIN_MYST || "0.1" },
+        timeout: 45000,
+        env: { SETTLE_MIN_MYST: periodicMin },
       });
       let parsed = null;
       try { parsed = JSON.parse(r.out || "{}"); } catch {}
@@ -221,11 +338,17 @@ async function tick() {
         unsettled: parsed ? parsed.unsettled : null,
         threshold: parsed ? parsed.threshold : null,
         action: parsed ? parsed.action : null,
+        postStatus: parsed ? parsed.post_status : null,
+        postBody: parsed ? parsed.post_body : null,
+        syncOk: parsed ? parsed.sync_ok : null,
+        syncStatus: parsed ? parsed.sync_status : null,
+        syncBody: parsed ? parsed.sync_body : null,
         readiness: !!(parsed && parsed.readiness && parsed.readiness.ready),
-        error: r.ok ? null : r.err,
+        intervalSeconds: settleIntervalSec,
+        error: r.ok ? null : ((parsed && parsed.error) || r.err),
       };
       writeJson(settlePath, rec);
-      appendLog(`[${now()}] tick ${state.tick}: settle action=${rec.action} unsettled=${rec.unsettled} threshold=${rec.threshold} triggered=${rec.triggered} ready=${rec.readiness}${rec.error ? ` err=${rec.error.slice(0,120)}` : ""}`);
+      appendLog(`[${now()}] tick ${state.tick}: settle action=${rec.action} unsettled=${rec.unsettled} threshold=${rec.threshold} triggered=${rec.triggered} post=${rec.postStatus} sync=${rec.syncStatus} ready=${rec.readiness}${rec.error ? ` err=${String(rec.error).slice(0,120)}` : ""}`);
     }
   } catch (e) { appendLog(`[${now()}] tick ${state.tick}: continuous-action err ${String(e).slice(0,120)}`); }
 

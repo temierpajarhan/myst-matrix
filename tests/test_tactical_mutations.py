@@ -226,6 +226,7 @@ class TestMystServicesProfile(unittest.TestCase):
         self.assertIn("--dns-resolution-headstart", src)
         self.assertIn("PRE_HANDOFF_SETTLE_GUARD", src)
         self.assertIn("/transactor/settle/history", src)
+        self.assertIn("hermes_ids", src)
         self.assertIn("--payment.price-gib", src)
         # Block 2: new protocol discovery + UDP-degradation failover.
         self.assertIn("quic_scraping", src)
@@ -340,6 +341,21 @@ class TestZeroJitterQos(unittest.TestCase):
         self.assertIn("active_client_sessions", text)
         self.assertIn("deferring state-bundle push", text)
         self.assertIn("active_sessions", text)
+
+    def test_stream_transport_multi_relay_fallback(self):
+        with open(os.path.join(ROOT, "matrix", "layer1", "crates", "stream_transport",
+                               "src", "lib.rs"), encoding="utf-8") as fh:
+            src = fh.read()
+        for host in ("use1-1.relay.n0.iroh.link", "euc1-1.relay.n0.iroh.link",
+                     "usw1-1.relay.n0.iroh.link", "aps1-1.relay.n0.iroh.link"):
+            self.assertIn(host, src)
+
+    def test_loop_swarm_tick_and_log_limit(self):
+        with open(os.path.join(ROOT, "loop", "infinite-loop.mjs"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("swarm-tick", src)
+        self.assertIn("MAX_LOG_BYTES", src)
+        self.assertIn("rotateLoopLogs", src)
 
 
 if __name__ == "__main__":
