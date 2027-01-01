@@ -295,6 +295,7 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
     post_status = 0
     post_body = ""
     sync_result = None
+    settle_endpoint = "/transactor/settle/async"
     if need and trigger:
         if not provider_id or not hermes_id:
             details = details or _tequilapi_identity_details(base, timeout=timeout)
@@ -305,20 +306,22 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
         body = {"provider_id": provider_id}
         if hermes_id:
             body["hermes_ids"] = [hermes_id]
-        posted = _post_settle(base, "/transactor/settle/async", body, timeout=timeout)
+        # A 202 from async hides transactor errors; sync_check sends a single
+        # sync request that returns the explicit 200/500 result, so the claim
+        # is not sent twice.
+        settle_endpoint = "/transactor/settle/sync" if sync_check else "/transactor/settle/async"
+        posted = _post_settle(base, settle_endpoint, body, timeout=timeout)
         triggered = bool(posted["ok"])
         post_status = posted["status"]
         post_body = posted["body"] or posted["error"]
         if sync_check:
-            # A 202 from async hides transactor errors; sync returns the
-            # explicit 200/500 result for the same provider and hermes.
-            sync_result = _post_settle(base, "/transactor/settle/sync", body, timeout=timeout)
+            sync_result = posted
     out = {"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
            "need_settle": bool(need), "triggered": bool(triggered),
            "post_status": post_status, "post_body": post_body[:300],
            "pack_bundle": True, "history_count": len(entries),
            "provider_id": provider_id, "hermes_id": hermes_id,
-           "settle_endpoint": "/transactor/settle/async",
+           "settle_endpoint": settle_endpoint,
            "source": unstable_key or "history.entries",
            "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
     if sync_result is not None:

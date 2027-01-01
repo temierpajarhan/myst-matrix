@@ -280,7 +280,8 @@ class TestPreHandoffSettleGuard(unittest.TestCase):
         self.assertEqual(out["post_status"], 202)
 
     def test_sync_check_surfaces_transactor_error(self):
-        base = self._live_side_effect([], [])
+        calls, requests = [], []
+        base = self._live_side_effect(calls, requests)
 
         def with_sync_error(req, timeout=5):
             url = getattr(req, "full_url", str(req))
@@ -292,8 +293,12 @@ class TestPreHandoffSettleGuard(unittest.TestCase):
 
         with patch("orchestrator.urllib.request.urlopen", side_effect=with_sync_error):
             out = orchestrator.pre_handoff_settle_guard(trigger=True, sync_check=True)
-        self.assertTrue(out["triggered"])
-        self.assertEqual(out["post_status"], 202)
+        # --settle-now uses only the sync endpoint: no async + sync double post.
+        settle_posts = [r for r in requests if r[0].endswith("/transactor/settle/async")]
+        self.assertEqual(settle_posts, [])
+        self.assertEqual(out["settle_endpoint"], "/transactor/settle/sync")
+        self.assertFalse(out["triggered"])
+        self.assertEqual(out["post_status"], 500)
         self.assertTrue(out["sync_checked"])
         self.assertFalse(out["sync_ok"])
         self.assertEqual(out["sync_status"], 500)

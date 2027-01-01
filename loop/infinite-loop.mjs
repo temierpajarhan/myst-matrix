@@ -14,6 +14,9 @@ const QUEUE_FILE = path.join(LOOP, "queue.json");
 const PASSPHRASE_FILE = path.join(process.env.HOME || "", ".radicle-passphrase");
 const LAYER1_DIR = path.join(LOOP, "layer1");
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
+const MYST_BIN = process.env.MYST_BIN || path.join(process.env.HOME || "", ".mystnodes-new-bin", "myst");
+const MYST_DATA_DIR = process.env.MYST_DATA_DIR || path.join(process.env.HOME || "", ".mysterium-node");
+const MYST_IDENTITY = process.env.MYST_PROVIDER_ID || "0x6b26f9ed814d678f00cb4d62155978e04c538820";
 
 fs.mkdirSync(LOOP, { recursive: true });
 
@@ -171,6 +174,103 @@ function httpGet(url, timeout = 3000) {
   });
 }
 
+function httpJson(method, urlStr, body, headers = {}, timeout = 5000) {
+  return new Promise((resolve) => {
+    const u = new URL(urlStr);
+    const payload = body ? JSON.stringify(body) : "";
+    const req = http.request({
+      hostname: u.hostname, port: u.port, path: u.pathname + u.search, method,
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload), ...headers },
+      timeout,
+    }, (res) => {
+      let b = "";
+      res.on("data", (d) => (b += d));
+      res.on("end", () => resolve({ status: res.statusCode, body: b.slice(0, 400) }));
+    });
+    req.on("error", (e) => resolve({ status: 0, error: e.message }));
+    req.on("timeout", () => { req.destroy(); resolve({ status: 0, error: "timeout" }); });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function tequilapiAuth() {
+  let pass = process.env.TEQUILAPI_PASS || "";
+  let user = process.env.TEQUILAPI_USER || "myst";
+  try {
+    const cfg = fs.readFileSync(path.join(MYST_DATA_DIR, "config-mainnet.toml"), "utf8");
+    const m = cfg.match(/\[tequilapi\.auth\][\s\S]*?username\s*=\s*"([^"]*)"[\s\S]*?password\s*=\s*"([^"]*)"/);
+    if (m) { user = m[1] || user; pass = m[2] || pass; }
+  } catch {}
+  return pass ? { Authorization: "Basic " + Buffer.from(`${user}:${pass}`).toString("base64") } : {};
+}
+
+// Watchdog: start myst only when its process is gone, healthcheck fails and DNS
+// is reachable again. A short outage like "no such host" must not kill the
+// node forever; while DNS is down the loop waits for the next tick.
+async function ensureMystNode(state) {
+  const hc = await httpGet("http://127.0.0.1:4050/healthcheck", 3000);
+  if (hc.status === 200) return;
+  const wd = { checkedAt: now(), health: hc.status, action: "none" };
+  const pg = run("pgrep", ["-f", "myst --userspace"]);
+  if (pg.ok && pg.out.length > 0) {
+    wd.action = "process_alive_waiting";
+    state.myst.watchdog = wd;
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog: process alive but healthcheck=${hc.status}`);
+    return;
+  }
+  const dns = run("python3", ["-c", "import socket; socket.getaddrinfo('observer.mysterium.network',443); socket.getaddrinfo('broker.mysterium.network',4222)"], { timeout: 8000 });
+  if (!dns.ok) {
+    wd.action = "dns_wait";
+    state.myst.watchdog = wd;
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog: DNS not ready, wait for next tick`);
+    return;
+  }
+  if (!fs.existsSync(MYST_BIN)) {
+    wd.action = "missing_binary";
+    state.myst.watchdog = wd;
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog: binary missing at ${MYST_BIN}`);
+    return;
+  }
+  const args = ["--userspace", "--launcher.ver=2.2.7/macos",
+    `--config-dir=${MYST_DATA_DIR}`, `--data-dir=${MYST_DATA_DIR}`,
+    `--log-dir=${MYST_DATA_DIR}`, `--node-ui-dir=${path.join(MYST_DATA_DIR, "nodeui")}`,
+    "service", "--agreed-terms-and-conditions"];
+  try {
+    const child = spawn(MYST_BIN, args, { cwd: path.dirname(MYST_BIN), detached: true, stdio: "ignore" });
+    child.unref();
+  } catch (e) {
+    wd.action = "spawn_failed";
+    state.myst.watchdog = wd;
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog spawn failed: ${String(e).slice(0, 120)}`);
+    return;
+  }
+  let up = false;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const h = await httpGet("http://127.0.0.1:4050/healthcheck", 3000);
+    if (h.status === 200) { up = true; break; }
+  }
+  wd.action = up ? "restarted" : "restart_failed";
+  if (up) {
+    // Existing keystore of this host uses an empty passphrase unless overridden.
+    const un = await httpJson("PUT", `http://127.0.0.1:4050/identities/${MYST_IDENTITY}/unlock`,
+      { passphrase: process.env.MYST_KEYSTORE_PASSPHRASE || "" }, tequilapiAuth());
+    wd.unlockStatus = un.status;
+    const teq2 = await httpGet("http://127.0.0.1:4050/identities");
+    if (teq2.status === 200) {
+      try {
+        state.myst.identity = JSON.parse(teq2.body || "{}").identities?.[0]?.id || state.myst.identity;
+        state.myst.process = true;
+      } catch {}
+    }
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog restarted after DNS ok; unlock=${un.status} identity=${state.myst.identity}`);
+  } else {
+    appendLog(`[${now()}] tick ${state.tick}: myst watchdog restart failed (healthcheck still down)`);
+  }
+  state.myst.watchdog = wd;
+}
+
 function ensurePassphrase() {
   if (fs.existsSync(PASSPHRASE_FILE)) return fs.readFileSync(PASSPHRASE_FILE, "utf8").trim();
   const p = crypto.randomBytes(24).toString("hex");
@@ -215,6 +315,7 @@ async function tick() {
     nodeui: nodeui.status,
     identity: teq.status === 200 ? (JSON.parse(teq.body || "{}").identities?.[0]?.id || null) : null,
   };
+  try { await ensureMystNode(state); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: myst watchdog err ${String(e).slice(0, 120)}`); }
 
   // Radicle state
   const rSelf = run("rad", ["self"]);
