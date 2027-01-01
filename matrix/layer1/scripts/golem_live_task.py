@@ -142,9 +142,10 @@ async def yapapi_run(budget, payment_network=None, capture=None):
         try:
             prov = getattr(event, "provider_id", None)
             agrid = getattr(event, "agreement_id", None)
-            if prov and not capture.get("provider_id"):
+            is_agreement = isinstance(event, yap_events.AgreementEvent)
+            if prov and (is_agreement or not capture.get("provider_id")):
                 capture["provider_id"] = str(prov)
-            if agrid and not capture.get("agreement_id"):
+            if agrid and (is_agreement or not capture.get("agreement_id")):
                 capture["agreement_id"] = str(agrid)
             if isinstance(event, yap_events.TaskFinished) and not capture.get("provider_id"):
                 ag = getattr(event, "agreement", None)
