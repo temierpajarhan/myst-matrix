@@ -219,7 +219,7 @@ pub fn op_subject_passport(args: &[String]) -> Result<Value> {
         Some(text) => EpochId::pcd_digest(text.as_bytes()),
         None => pcd_digest,
     };
-    let act = LiveSubjectAct::sign(act_kind, &subject_id, act_at, payload_hash, &signing_key);
+    let act = LiveSubjectAct::sign(act_kind, subject_id.clone(), act_at, payload_hash, &signing_key);
     passport.add_act(act, &signing_key);
     let verified = passport.verify();
     let out_json = passport.to_json();

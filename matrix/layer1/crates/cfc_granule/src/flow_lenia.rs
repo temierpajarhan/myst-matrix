@@ -449,7 +449,7 @@ impl DgmArchive {
         let phi = asynch_phi(&node_id, 12.0);
         self.branches.push(DgmBranch {
             id,
-            parent: Some(parent),
+            parent: Some(parent.clone()),
             epsilon: (0.45 + 0.1 * novelty).clamp(0.3, 0.8),
             tau: 12.0,
             score,
