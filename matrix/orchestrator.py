@@ -1093,6 +1093,58 @@ def free_quota_serial_plan(children, env=None, start: str = None,
     return plan
 
 
+def auto_swarm_seed_plan(parent: str = "", child: str = "node-02", env=None,
+                         readiness: dict = None) -> dict:
+    """Readiness of the automatic serial seed trigger (`swarm-seed -> node-02`).
+
+    Funds are read from treasury.settlement_readiness() and the free quota plan
+    from QuotaNavigator. No manual config edit is needed: the loop only arms on
+    the first observation and launches on a false -> true transition.
+    """
+    env = env if env is not None else os.environ
+    parent = (parent or env.get("MYST_PROVIDER_ID") or env.get("NODE_ID") or "").strip()
+    if readiness is None:
+        if treasury is not None:
+            try:
+                readiness = treasury.settlement_readiness(env=env)
+            except Exception as exc:  # noqa: BLE001
+                readiness = {"ok": False, "ready": False, "error": str(exc)[:200]}
+        else:
+            readiness = {"ok": False, "ready": False, "error": "treasury_unavailable"}
+    funds_ready = bool(readiness.get("ready"))
+    quota = {"ok": False, "reason": "quota_navigator_unavailable", "quotas": []}
+    quota_ready = False
+    if quota_navigator is not None:
+        plan = free_quota_serial_plan([child], env, start=env.get("QUOTA_CURRENT"))
+        nav_snapshot = plan.get("snapshot") or {}
+        pools = nav_snapshot.get("pools") or {}
+        quota_ready = any(bool(p.get("active")) and float(p.get("remaining") or 0.0) > 0.0
+                          for p in pools.values())
+        first = (plan.get("plan") or [{}])[0]
+        quota = {"ok": bool(plan.get("ok")), "quotas": plan.get("quotas") or [],
+                 "target": first.get("target"), "quota": first.get("quota"),
+                 "headroom": first.get("headroom"), "carry": plan.get("carry") or [],
+                 "transport": plan.get("transport") or []}
+    command = ["python3", "matrix/orchestrator.py", "--op", "swarm-seed",
+               "--parent", parent, "--children", child,
+               "--state-dir", layer1_state_dir()]
+    return {
+        "ok": True,
+        "parent": parent,
+        "child": child,
+        "funds_ready": funds_ready,
+        "quota_ready": bool(quota_ready),
+        "should_seed": bool(parent and (funds_ready or quota_ready)),
+        "required_myst": readiness.get("required_myst"),
+        "confirmed_balance_myst": readiness.get("confirmed_balance_myst"),
+        "settle_min_myst": _settle_min_myst(env),
+        "periodic_settle_min_myst": _periodic_settle_min_myst(env),
+        "settle_interval": int(_to_float(env.get("SETTLE_INTERVAL"), DEFAULT_SETTLE_INTERVAL)),
+        "quota": quota,
+        "command": command,
+    }
+
+
 def myst_live_feed(tequilapi_base: str = "", password: str = "",
                    balance_myst: float = None, env=None) -> dict:
     """Read live myst :4050 sessions/stats/earnings and the MYST balance,
@@ -3795,6 +3847,8 @@ def main() -> int:
     ap.add_argument("--handoff", default="", help="force handoff of the given node id to the reserve")
     ap.add_argument("--settle-now", action="store_true",
                     help="force a TequilAPI claim of unsettled MYST from the live node")
+    ap.add_argument("--auto-seed-plan", action="store_true",
+                    help="print the auto swarm-seed -> child readiness plan")
     ap.add_argument("--probe-only", action="store_true", help="probe the first target and exit")
     ap.add_argument("--zero-flight", action="store_true",
                     help="zero-balance mode: akash-console driver + SDK image, rotate every TRIAL_TTL_SECONDS")
@@ -3829,6 +3883,10 @@ def main() -> int:
     # ~/.env is the operator secret store; repo .env is optional. Existing env wins.
     load_env_file("~/.env")
     load_env_file(os.path.join(os.path.dirname(HERE), ".env"))
+
+    if args.auto_seed_plan:
+        print(json.dumps(auto_swarm_seed_plan(args.parent, args.child or "node-02"), indent=2))
+        return 0
 
     if args.settle_now:
         teq = (os.environ.get("TEQUILAPI") or os.environ.get("SETTLE_TEQUILAPI")

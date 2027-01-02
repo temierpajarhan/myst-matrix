@@ -36,36 +36,50 @@ pub const FEED_KEYS: [&str; 6] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedMetrics {
     pub values: [u32; 6],
+    /// Explicit Polygon RPC health from the `rpc_ok` key. `None` keeps the
+    /// legacy mapping where `ocean_alive` doubles as the CfC `rpc_ok` input.
+    pub rpc_ok: Option<u32>,
 }
 
 impl FeedMetrics {
     pub fn healthy() -> Self {
         Self {
             values: [1, 1, 1, 120, 1, 86_400],
+            rpc_ok: None,
         }
     }
 
     pub fn degraded() -> Self {
         Self {
             values: [0, 1, 0, 1_500, 40, 60],
+            rpc_ok: None,
         }
     }
 
     pub fn from_json(text: &str) -> Result<Self> {
         let value: Value = serde_json::from_str(text).context("feed metrics json")?;
         let mut values = Self::healthy().values;
+        let mut rpc_ok = None;
         if let Some(object) = value.as_object() {
             for (index, key) in FEED_KEYS.iter().enumerate() {
                 if let Some(raw) = object.get(*key) {
                     values[index] = json_u32(raw).unwrap_or(values[index]);
                 }
             }
+            if let Some(raw) = object.get("rpc_ok") {
+                rpc_ok = json_u32(raw);
+            }
         }
-        Ok(Self { values })
+        Ok(Self { values, rpc_ok })
     }
 
     pub fn quality(&self) -> u32 {
         self.values[0]
+    }
+
+    /// CfC `rpc_ok` input: explicit `rpc_ok` wins, else legacy `ocean_alive`.
+    pub fn rpc_ok(&self) -> u32 {
+        self.rpc_ok.unwrap_or(self.values[2])
     }
 
     pub fn project(&self) -> [u32; 6] {
@@ -405,7 +419,7 @@ impl Organism {
         let input = [
             v[3] as f32,
             v[4] as f32,
-            v[2] as f32,
+            metrics.rpc_ok() as f32,
             v[1] as f32,
             v[0] as f32,
         ];
@@ -629,15 +643,38 @@ impl Organism {
         let umbral_ok = grant.plaintext == payload && grant.proxy_blind;
 
         let shards = 4;
-        let (packets, k_shards, symbol_len) =
-            stream_transport::encode_generation(&payload, shards, shards * 2, self.gen + 7)
-                .map_err(|err| anyhow!(err))?;
-        let sent = packets.len();
-        let kept = stream_transport::drop_packets(packets, 30, k_shards);
-        let kept_len = kept.len();
-        let decoded = stream_transport::decode_generation(kept, k_shards, symbol_len, payload.len())
-            .map_err(|err| anyhow!(err))?;
-        let rlnc_ok = decoded == payload;
+        // RLNC over GF(2^8) can draw a rank-deficient packet set for one seed
+        // (especially after the 30 % drop). Retry with another seed so a
+        // healthy node is not marked failed by a random coding draw.
+        let mut chosen = None;
+        let mut last_error = String::from("RLNC generation failed");
+        for attempt in 0..8u64 {
+            let (packets, k, symbol_len) = match stream_transport::encode_generation(
+                &payload,
+                shards,
+                shards * 2,
+                self.gen + 7 + attempt * 17,
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    last_error = err.to_string();
+                    continue;
+                }
+            };
+            let sent = packets.len();
+            let kept = stream_transport::drop_packets(packets, 30, k);
+            let kept_len = kept.len();
+            match stream_transport::decode_generation(kept, k, symbol_len, payload.len()) {
+                Ok(decoded) if decoded == payload => {
+                    chosen = Some((sent, kept_len));
+                    break;
+                }
+                Ok(_) => last_error = "RLNC decoded payload mismatch".to_string(),
+                Err(err) => last_error = err.to_string(),
+            }
+        }
+        let (sent, kept_len) = chosen.ok_or_else(|| anyhow!(last_error))?;
+        let rlnc_ok = true;
 
         let envelope = Envelope::new(
             self.node_id.clone(),
@@ -801,7 +838,7 @@ pub(crate) fn continue_granule(
     for value in [
         v[3] as f32,
         v[4] as f32,
-        u32::from(v[2] > 0) as f32,
+        u32::from(metrics.rpc_ok() > 0) as f32,
         u32::from(v[1] > 0) as f32,
         v[0] as f32,
     ] {
@@ -991,6 +1028,36 @@ mod tests {
             auth: true
         }
         .opened());
+    }
+
+    #[test]
+    fn rpc_ok_and_ocean_alive_are_independent() {
+        // Polygon RPC is healthy while the Ocean Node stream is down: the
+        // explicit rpc_ok keeps CfC in SILENCE, ocean_alive stays 0.
+        let rpc_up = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":0,"rpc_ok":1,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":3600}"#;
+        let metrics = FeedMetrics::from_json(rpc_up).unwrap();
+        assert_eq!(metrics.values[2], 0);
+        assert_eq!(metrics.rpc_ok(), 1);
+        let mut organism = Organism::new(node_id());
+        organism.predicted = organism.encoder.encode(&metrics).phases;
+        let out = organism.tick(&metrics, None, 1_000).unwrap();
+        assert_eq!(out["decision"], json!("SILENCE"));
+        assert_eq!(out["mode"], json!("SILENCE"));
+        assert_eq!(out["emit"], json!(false));
+
+        // Ocean Node is healthy while the RPC is down: SWITCH_RPC.
+        let rpc_down = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":1,"rpc_ok":0,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":3600}"#;
+        let metrics = FeedMetrics::from_json(rpc_down).unwrap();
+        assert_eq!(metrics.values[2], 1);
+        assert_eq!(metrics.rpc_ok(), 0);
+        let mut organism = Organism::new(node_id());
+        organism.predicted = organism.encoder.encode(&metrics).phases;
+        let out = organism.tick(&metrics, None, 1_000).unwrap();
+        assert_eq!(out["decision"], json!("SWITCH_RPC"));
+
+        // Backwards compatibility: without rpc_ok the old ocean_alive mapping.
+        let legacy = r#"{"myst_quality":1,"myst_nat":1,"ocean_alive":0,"rpc_rtt_ms":120,"loss_pct":1,"ttl_left_s":3600}"#;
+        assert_eq!(FeedMetrics::from_json(legacy).unwrap().rpc_ok(), 0);
     }
 
     #[test]

@@ -30,6 +30,16 @@ function writeJson(p, v) {
   fs.writeFileSync(p, JSON.stringify(v, null, 2) + "\n");
 }
 
+function loadStateKey() {
+  if (process.env.STATE_KEY) return process.env.STATE_KEY.trim();
+  try {
+    const envFile = path.join(process.env.HOME || "", ".env");
+    const m = fs.readFileSync(envFile, "utf8").match(/^STATE_KEY=(.+)$/m);
+    if (m) return m[1].trim();
+  } catch {}
+  return "";
+}
+
 function appendLog(line) {
   fs.appendFileSync(ACTIVITY, line + "\n");
 }
@@ -103,8 +113,8 @@ function ensureLayer1() {
 }
 
 // Live Polygon JSON-RPC probe. RPC_PROXY wins when set; otherwise a free
-// public endpoint. The bridge maps ocean_alive to the CfC rpc_ok input, so a
-// healthy probe is what lets the healthy feed stay in SILENCE.
+// public endpoint. rpc_ok is now its own feed field, so a healthy Polygon RPC
+// keeps CfC in SILENCE even when the Ocean Node stream is down.
 function rpcEndpoints() {
   const list = [];
   const add = (u) => { if (u && !list.includes(u)) list.push(u); };
@@ -134,18 +144,40 @@ function probeRpc() {
   return { ok: false, url: null, rtt_ms: 1500 };
 }
 
+// Live Ocean Node health probe: independent from the Polygon RPC flag.
+function oceanEndpoints() {
+  const raw = process.env.OCEAN_HEALTH_URL || "http://127.0.0.1:8000";
+  return raw.split(",").map((u) => u.trim().replace(/\/$/, "")).filter(Boolean);
+}
+
+function probeOcean() {
+  for (const base of oceanEndpoints()) {
+    const r = run("curl", ["-sS", "--max-time", "2", base + "/"], { timeout: 3000 });
+    if (!r.ok) continue;
+    try {
+      const p = JSON.parse(r.out || "{}");
+      if (p && typeof p === "object" && ["version", "nodeId", "id", "providerAddress", "software"].some((k) => k in p)) {
+        return { ok: true, url: base };
+      }
+    } catch {}
+  }
+  return { ok: false, url: null };
+}
+
 function runSwarmTick(state) {
   const bridge = ensureLayer1();
   if (!bridge) {
     state.layer1 = { ok: false, ranAt: now(), error: "layer1-bridge unavailable for this platform" };
-    return;
+    return null;
   }
   const nodeId = state.myst?.identity || "local-node";
   const rpc = probeRpc();
+  const ocean = probeOcean();
   const input = JSON.stringify({
     myst_quality: state.myst?.identity ? 1 : 0,
     myst_nat: 1,
-    ocean_alive: rpc.ok ? 1 : 0,
+    ocean_alive: ocean.ok ? 1 : 0,
+    rpc_ok: rpc.ok ? 1 : 0,
     rpc_rtt_ms: rpc.rtt_ms,
     loss_pct: rpc.ok ? 1 : 40,
     ttl_left_s: 3600,
@@ -164,17 +196,121 @@ function runSwarmTick(state) {
     if (wasm) args.push("--wasm", wasm);
   }
   const r = run(bridge, args, { timeout: 30000 });
+  let parsed = null;
+  if (r.ok) { try { parsed = JSON.parse(r.out || "{}"); } catch {} }
+  const prevCap = state.layer1?.metaCapsule || state.metaCapsule || null;
   state.layer1 = {
     ok: r.ok,
     ranAt: now(),
     bridge,
     stateFile,
     rpc: { ok: rpc.ok, url: rpc.url, rtt_ms: rpc.rtt_ms },
+    ocean,
+    tick: parsed ? {
+      decision: parsed.decision ?? null,
+      mode: parsed.mode ?? null,
+      gen: parsed.gen ?? null,
+      pcd_digest: parsed.pcd_digest ?? null,
+      feed_mismatch: parsed.feed_mismatch ?? null,
+    } : null,
+    metaCapsule: prevCap,
     output: r.ok ? (r.out || "").slice(0, 300) : null,
-    error: r.ok ? null : (r.err || "swarm-tick failed").slice(0, 200),
+    error: r.ok ? null : (r.out || r.err || "swarm-tick failed").slice(0, 240),
   };
-  if (r.ok) appendLog(`[${now()}] tick ${state.tick}: swarm-tick ok state=${path.basename(stateFile)} out=${(r.out || "").slice(0, 120)}`);
-  else appendLog(`[${now()}] tick ${state.tick}: swarm-tick failed: ${String(r.err || "").slice(0, 160)}`);
+  if (r.ok) appendLog(`[${now()}] tick ${state.tick}: swarm-tick ok state=${path.basename(stateFile)} rpc=${rpc.ok ? rpc.rtt_ms + "ms" : "down"} ocean=${ocean.ok} decision=${parsed?.decision ?? "?"} gen=${parsed?.gen ?? "?"} mode=${parsed?.mode ?? "?"}`);
+  else appendLog(`[${now()}] tick ${state.tick}: swarm-tick failed: ${String(r.out || r.err || "").slice(0, 240)}`);
+  return parsed;
+}
+
+function activeMystSessions() {
+  const auth = tequilapiAuth().Authorization;
+  const args = ["-sS", "--max-time", "3"];
+  if (auth) args.push("-H", `Authorization: ${auth}`);
+  args.push("http://127.0.0.1:4050/sessions");
+  const r = run("curl", args, { timeout: 5000 });
+  if (!r.ok) return null;
+  try {
+    const d = JSON.parse(r.out || "{}");
+    const items = Array.isArray(d) ? d : (d.items || []);
+    return Array.isArray(items) ? items.length : null;
+  } catch { return null; }
+}
+
+// Publish the live meta-capsule/v1 + encrypted cfc_state snapshot to nostr://
+// (kind:30078) on a gen shift, or in a low-load pause (Zero-Jitter QoS: only
+// with 0 active client sessions).
+function maybePublishMetaCapsule(state, tick) {
+  if (!tick || !tick.pcd_digest || !tick.gen) return;
+  const prev = state.metaCapsule || {};
+  if (Date.now() - (prev.attemptMs || 0) < 15 * 60 * 1000) return;
+  const genChanged = Number(tick.gen) !== Number(prev.gen);
+  const initial = !prev.at;
+  const sessions = activeMystSessions();
+  let reason = null;
+  if (initial) reason = "initial";
+  else if (genChanged && Date.now() - (prev.lastAtMs || 0) >= 3600 * 1000) reason = "gen_change";
+  else if (Date.now() - (prev.lastAtMs || 0) > 6 * 3600 * 1000 && (sessions === 0 || sessions === null)) reason = "low_load_pause";
+  if (!reason) return;
+  const nodeId = state.myst?.identity || MYST_IDENTITY;
+  const tickFile = path.join("/tmp", `myst-tick-${process.pid}-${state.tick}.json`);
+  fs.writeFileSync(tickFile, JSON.stringify(tick));
+  const env = { ...process.env, STATE_KEY: loadStateKey() };
+  const r = run("python3", [path.join(ROOT, "scripts", "publish_meta_capsule.py"),
+    "--node-id", nodeId, "--state-dir", LAYER1_DIR, "--tick-json", tickFile], { timeout: 90000, env });
+  try { fs.unlinkSync(tickFile); } catch {}
+  let res = null;
+  if (r.out) { try { res = JSON.parse(r.out); } catch {} }
+  const rec = { ...prev, attemptedAt: now(), attemptMs: Date.now(), reason, sessions, error: null };
+  if (res && res.ok) {
+    Object.assign(rec, {
+      at: now(), lastAtMs: Date.now(), gen: res.gen, pcd_digest: res.pcd_digest,
+      event_id: res.event_id, pubkey: res.pubkey, relays_ok: res.relays_ok,
+      relays_total: res.relays_total, relays: res.relays, workerd: res.workerd,
+      cfc_state: res.cfc_state, state_bundle: res.state_bundle, settle_guard: res.settle_guard,
+    });
+    appendLog(`[${now()}] tick ${state.tick}: meta-capsule published reason=${reason} gen=${res.gen} event=${res.event_id} relays=${res.relays_ok}/${res.relays_total} bundle=${res.state_bundle?.file || "?"} sha=${String(res.cfc_state?.sha256 || "").slice(0, 16)}`);
+  } else {
+    rec.error = (res && res.error) || r.err || (r.out || "publish failed").slice(0, 200);
+    appendLog(`[${now()}] tick ${state.tick}: meta-capsule publish failed reason=${reason}: ${String(rec.error).slice(0, 180)}`);
+  }
+  state.metaCapsule = rec;
+  if (state.layer1) state.layer1.metaCapsule = rec;
+}
+
+// Auto trigger for serial seeding (swarm-seed -> node-02) when funds or a
+// fresh external quota make QuotaNavigator ready. The first observation arms
+// the trigger; a false -> true transition launches it without config edits.
+function maybeAutoSwarmSeed(state) {
+  const seedStatePath = path.join(LOOP, "seed-trigger-state.json");
+  const prev = readJson(seedStatePath, {});
+  if (prev.checkedMs && Date.now() - prev.checkedMs < 30 * 60 * 1000) return;
+  const parent = state.myst?.identity || MYST_IDENTITY;
+  const r = run("python3", [path.join(ROOT, "matrix", "orchestrator.py"), "--auto-seed-plan", "--parent", parent, "--child", "node-02"], { timeout: 30000 });
+  let plan = null;
+  try { plan = JSON.parse(r.out || "{}"); } catch {}
+  const rec = {
+    checkedMs: Date.now(), checkedAt: now(), parent, child: "node-02",
+    ready: !!(plan && plan.should_seed), funds_ready: !!(plan && plan.funds_ready),
+    quota_ready: !!(plan && plan.quota_ready), required_myst: plan ? plan.required_myst : null,
+    confirmed_balance_myst: plan ? plan.confirmed_balance_myst : null,
+    quotas: plan && plan.quota ? plan.quota.quotas : null, command: plan ? plan.command : null,
+    triggered: false, lastTriggeredAt: prev.lastTriggeredAt || null,
+    baseline: prev.ready === undefined,
+    error: plan && plan.ok ? null : (r.err || "auto-seed-plan failed").slice(0, 200),
+  };
+  if (prev.ready === false && rec.ready && rec.command) {
+    try {
+      const child = spawn("python3", rec.command.slice(1), { detached: true, stdio: "ignore", cwd: ROOT,
+        env: { ...process.env, STATE_KEY: loadStateKey() } });
+      child.unref();
+      rec.triggered = true;
+      rec.lastTriggeredAt = now();
+      appendLog(`[${now()}] tick ${state.tick}: auto swarm-seed -> node-02 launched (ready transition, parent=${parent})`);
+    } catch (e) { rec.error = String(e).slice(0, 160); }
+  } else if (rec.baseline) {
+    appendLog(`[${now()}] tick ${state.tick}: auto swarm-seed armed (ready=${rec.ready} funds=${rec.funds_ready} quota=${rec.quota_ready} parent=${parent} child=node-02)`);
+  }
+  writeJson(seedStatePath, rec);
 }
 
 function run(cmd, args, opts = {}) {
@@ -429,7 +565,10 @@ async function tick() {
   }
 
   // Real Layer 1 swarm-tick (native bridge on this host, downloaded if missing).
-  try { runSwarmTick(state); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: swarm-tick err ${String(e).slice(0, 120)}`); }
+  let layerTick = null;
+  try { layerTick = runSwarmTick(state); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: swarm-tick err ${String(e).slice(0, 120)}`); }
+  try { maybePublishMetaCapsule(state, layerTick); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: meta-capsule err ${String(e).slice(0, 120)}`); }
+  try { maybeAutoSwarmSeed(state); } catch (e) { appendLog(`[${now()}] tick ${state.tick}: auto-seed err ${String(e).slice(0, 120)}`); }
 
   // Continuous action: keep seeding/verification fresh without stalling the tick.
   try {
