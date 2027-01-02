@@ -294,18 +294,22 @@ function maybeAutoSwarmSeed(state) {
     quota_ready: !!(plan && plan.quota_ready), required_myst: plan ? plan.required_myst : null,
     confirmed_balance_myst: plan ? plan.confirmed_balance_myst : null,
     quotas: plan && plan.quota ? plan.quota.quotas : null, command: plan ? plan.command : null,
-    triggered: false, lastTriggeredAt: prev.lastTriggeredAt || null,
+    triggered: prev.triggered === true, lastTriggeredAt: prev.lastTriggeredAt || null,
+    triggeredAt: prev.triggeredAt || null, triggerResult: prev.triggerResult || null,
     baseline: prev.ready === undefined,
     error: plan && plan.ok ? null : (r.err || "auto-seed-plan failed").slice(0, 200),
   };
-  if (prev.ready === false && rec.ready && rec.command) {
+  // Latch: launch once when ready && !triggered, then record the outcome.
+  if (rec.ready && !prev.triggered && rec.command) {
     try {
-      const child = spawn("python3", rec.command.slice(1), { detached: true, stdio: "ignore", cwd: ROOT,
-        env: { ...process.env, STATE_KEY: loadStateKey() } });
-      child.unref();
+      const rr = run("python3", rec.command.slice(1), { timeout: 180000,
+        env: { STATE_KEY: loadStateKey() } });
       rec.triggered = true;
+      rec.triggeredAt = now();
       rec.lastTriggeredAt = now();
-      appendLog(`[${now()}] tick ${state.tick}: auto swarm-seed -> node-02 launched (ready transition, parent=${parent})`);
+      rec.triggerResult = (rr.ok ? (rr.out || "ok") : (rr.err || "failed")).slice(0, 500);
+      appendLog(`[${now()}] tick ${state.tick}: auto swarm-seed -> node-02 launched (ready && !triggered, parent=${parent}) result=${rec.triggerResult.slice(0, 180)}`);
+      if (!rr.ok) rec.error = (rr.err || "auto-seed failed").slice(0, 200);
     } catch (e) { rec.error = String(e).slice(0, 160); }
   } else if (rec.baseline) {
     appendLog(`[${now()}] tick ${state.tick}: auto swarm-seed armed (ready=${rec.ready} funds=${rec.funds_ready} quota=${rec.quota_ready} parent=${parent} child=node-02)`);
