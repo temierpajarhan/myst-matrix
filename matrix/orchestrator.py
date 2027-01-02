@@ -979,13 +979,43 @@ def download_verify_granule(url: str = "", expected: str = "", dest: str = "") -
     zst = os.path.join(workdir, "cfc_granule.wasm.zst")
     wasm = dest or os.path.join(workdir, "cfc_granule.wasm")
     os.makedirs(os.path.dirname(wasm) or ".", exist_ok=True)
-    if shutil.which("curl"):
-        subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", zst, url],
-                       check=True, timeout=120)
-    else:
-        with urllib.request.urlopen(url, timeout=60) as resp, open(zst, "wb") as out:
-            shutil.copyfileobj(resp, out, 64 * 1024)
-    raw = open(zst, "rb").read()
+    # Public gateways can return a transient 404 per region/ASN. Try mirrors,
+    # then the bundled copy of the same eternal granule (verified by blake3).
+    candidates = [url]
+    tx = url.split("://", 1)[-1].split("/", 1)[-1].split("?")[0].strip("/")
+    if tx:
+        for host in ("ar-io.dev", "permagate.io", "g8way.io"):
+            cand = f"https://{host}/{tx}"
+            if cand not in candidates:
+                candidates.append(cand)
+    raw = None
+    source = ""
+    downloaded = False
+    last_error = ""
+    for cand in candidates:
+        try:
+            if shutil.which("curl"):
+                subprocess.run(["curl", "-fsSL", "--retry", "2", "--retry-all-errors",
+                                "--connect-timeout", "8", "--max-time", "60", "-o", zst, cand],
+                               check=True, timeout=90)
+            else:
+                with urllib.request.urlopen(cand, timeout=60) as resp, open(zst, "wb") as out:
+                    shutil.copyfileobj(resp, out, 64 * 1024)
+            raw = open(zst, "rb").read()
+            if raw:
+                source = cand
+                downloaded = True
+                break
+        except Exception as exc:  # noqa: BLE001 - try the next gateway
+            last_error = str(exc)[:160]
+    if raw is None:
+        bundled = os.path.join(HERE, "layer1", "granule", "cfc_granule.wasm.zst")
+        if os.path.isfile(bundled):
+            raw = open(bundled, "rb").read()
+            source = "bundled:" + bundled
+            zst = bundled
+        else:
+            raise RuntimeError(f"granule download failed: {last_error}")
     if raw.startswith(b"\x28\xb5\x2f\xfd"):
         if shutil.which("zstd"):
             dec = subprocess.run(["zstd", "-d", "-c", zst], capture_output=True, check=True)
@@ -1012,9 +1042,10 @@ def download_verify_granule(url: str = "", expected: str = "", dest: str = "") -
     verified = (actual == expected) if actual else True
     if not verified:
         raise RuntimeError(f"granule digest mismatch: got {actual}, expected {expected}")
-    return {"ok": True, "url": url, "wasm": wasm, "bytes": len(data),
+    return {"ok": True, "url": source or url, "wasm": wasm, "bytes": len(data),
             "granule_id": actual or expected, "expected": expected,
-            "verified": verified, "downloaded": True}
+            "verified": verified, "downloaded": downloaded,
+            "bundled": bool(source.startswith("bundled:"))}
 
 
 def swarm_profile_for_env(env: dict) -> dict:
