@@ -153,11 +153,17 @@ pub fn op_subject_passport(args: &[String]) -> Result<Value> {
         let passport =
             SubjectPassport::from_json(&value).ok_or_else(|| anyhow!("invalid passport JSON"))?;
         let verified = passport.verify();
+        if !verified {
+            return Err(anyhow!(
+                "subject-passport verification failed for {}",
+                passport.subject_id
+            ));
+        }
         return Ok(json!({
-            "ok": verified,
+            "ok": true,
             "op": "subject-passport",
             "mode": "verify",
-            "verified": verified,
+            "verified": true,
             "subject_id": passport.subject_id,
             "pcd_digest": passport.pcd_digest_hex(),
             "gen": passport.gen,
