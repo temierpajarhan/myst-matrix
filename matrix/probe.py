@@ -417,3 +417,73 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# --- DNS tail monitoring + UDP buffer / IPv6 diagnostics (Traffic Mutations) ---
+
+def dns_resolve_time(host, timeout=TIMEOUT):
+    """Measure actual DNS resolution time (ms) for a host. Returns None on failure."""
+    import time as _t
+    started = _t.monotonic()
+    try:
+        socket.getaddrinfo(host, None)
+        return round((_t.monotonic() - started) * 1000.0, 3)
+    except Exception:
+        return None
+
+
+def dns_resolve_times(hosts=None, timeout: float = TIMEOUT) -> dict:
+    if hosts is None:
+        hosts = ["observer.mysterium.network", "broker.mysterium.network",
+                 "polygon-bor-rpc.publicnode.com", "1.1.1.1"]
+    return {h: dns_resolve_time(h, timeout) for h in hosts}
+
+
+measure_dns = dns_resolve_times
+dns_resolve = dns_resolve_time
+dns_tail = dns_resolve_times
+
+
+def udp_buffer_diag() -> dict:
+    """Diagnose kernel UDP buffer settings without changing system config."""
+    out = {"rmem_max": None, "wmem_max": None, "rmem_default": None,
+           "wmem_default": None, "udp_mem": None, "ok": False}
+    paths = {
+        "rmem_max": "/proc/sys/net/core/rmem_max",
+        "wmem_max": "/proc/sys/net/core/wmem_max",
+        "rmem_default": "/proc/sys/net/core/rmem_default",
+        "wmem_default": "/proc/sys/net/core/wmem_default",
+        "udp_mem": "/proc/sys/net/ipv4/udp_mem",
+    }
+    try:
+        for key, path_ in paths.items():
+            try:
+                with open(path_) as fh:
+                    out[key] = fh.read().strip()
+            except Exception:
+                pass
+        # ok when buffers are reasonably large (>= 4 MiB) or non-Linux (None tolerated)
+        rmem = out["rmem_max"]
+        out["ok"] = (rmem is None) or (str(rmem).isdigit() and int(rmem) >= 4 * 1024 * 1024)
+    except Exception:
+        pass
+    return out
+
+
+def ipv6_channel(timeout: float = TIMEOUT) -> bool:
+    """Alias for IPv6 reachability on the channel."""
+    return bool(ipv6_direct(timeout=timeout))
+
+
+has_ipv6 = ipv6_channel
+ipv6_available = ipv6_channel
+
+
+def local_dns_cache_config() -> str:
+    """dnsmasq snippet for a lightweight local caching resolver (127.0.0.1)."""
+    return ("listen-address=127.0.0.1\n"
+            "bind-interfaces\n"
+            "cache-size=1000\n"
+            "no-resolv\n"
+            "server=1.1.1.1\n"
+            "server=8.8.8.8\n")

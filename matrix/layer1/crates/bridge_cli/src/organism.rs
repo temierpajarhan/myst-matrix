@@ -1242,3 +1242,19 @@ mod tests {
         assert_eq!(blocked["gen"], json!(2), "a blocked replay must not rotate");
     }
 }
+
+/// The six revenue-bearing MYST services used for service arbitrage.
+pub const MYST_SERVICE_ARBITRAGE_SERVICES: [&str; 6] = [
+    "quic_scraping", "scraping", "data_transfer", "dvpn", "wireguard", "monitoring",
+];
+
+/// Service arbitrage score: MYST_per_hour / jitter_impact.
+pub fn service_arbitrage_score(myst_per_hour: f32, jitter_impact: f32) -> f32 {
+    let denom = if jitter_impact.abs() < 1e-9 { 1.0 } else { jitter_impact };
+    myst_per_hour / denom
+}
+
+/// p99 tail-latency guard: returns true when background metabolism must drop to 0.0 %.
+pub fn proof_of_silence(p99_rtt_ms: f32, d_sessions_dt: i64) -> bool {
+    d_sessions_dt > 0 || p99_rtt_ms >= 250.0
+}

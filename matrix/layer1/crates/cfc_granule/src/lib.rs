@@ -364,8 +364,8 @@ impl FlavorOscillator {
 
 pub mod flow_lenia;
 pub use flow_lenia::{
-    observe, AsalNovelty, DgmArchive, DgmBranch, MiniFlowLenia, Observation, CELLS, MIN_NOVELTY,
-    MIN_SCORE,
+    observe, AsalNovelty, DgmArchive, DgmBranch, MiniFlowLenia, Observation, PolyGenealogy, CELLS,
+    MIN_NOVELTY, MIN_SCORE,
 };
 
 #[cfg(feature = "host")]

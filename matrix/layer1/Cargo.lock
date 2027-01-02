@@ -314,7 +314,9 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cfc_granule",
+ "ed25519-dalek",
  "epoch_crypto",
+ "hex",
  "iroh",
  "iroh-gossip",
  "qfhr_probe",
@@ -1186,9 +1188,11 @@ version = "0.1.0"
 dependencies = [
  "biscuit-auth",
  "blake3",
+ "ed25519-dalek",
  "hex",
  "hkdf",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "umbral-pre",
 ]

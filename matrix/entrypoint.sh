@@ -887,6 +887,7 @@ for item in entries:
         unsettled += amount(item.get("amount", 0.0), item.get("amount_tokens"))
 provider_id = os.environ.get("MYST_PROVIDER_ID", "")
 hermes_id = os.environ.get("MYST_HERMES_ID", "")
+per_hermes = None
 if (not isinstance(data, dict) or (data.get("unsettled") is None and data.get("unsettled_balance") is None)):
     ids = get("/identities")
     items = ids.get("identities") if isinstance(ids, dict) else ids
@@ -904,7 +905,34 @@ if (not isinstance(data, dict) or (data.get("unsettled") is None and data.get("u
                     unsettled = amount(tokens.get("wei"), tokens)
                 elif detail.get("earnings") is not None:
                     unsettled = amount(detail.get("earnings"))
-need = unsettled >= threshold
+                eph = detail.get("earnings_per_hermes") or {}
+                if isinstance(eph, dict) and eph:
+                    def _eph_amount(e):
+                        if not isinstance(e, dict):
+                            return 0.0
+                        v = e.get("earnings_tokens") or e.get("earnings")
+                        if isinstance(v, dict):
+                            return amount(v.get("wei"), v)
+                        return amount(v)
+                    chosen = eph.get(hermes_id) if hermes_id in eph else max(eph.values(), key=_eph_amount)
+                    if isinstance(chosen, dict):
+                        v = chosen.get("earnings_tokens") or chosen.get("earnings")
+                        if isinstance(v, dict):
+                            per_hermes = amount(v.get("wei"), v)
+                        elif v is not None:
+                            per_hermes = amount(v)
+                        if per_hermes is not None:
+                            unsettled = per_hermes
+fees = get("/transactor/fees")
+settlement_fee = 0.0
+if isinstance(fees, dict):
+    ft = fees.get("settlement_tokens") or {}
+    if ft:
+        settlement_fee = amount(ft.get("wei"), ft)
+    elif fees.get("settlement") is not None:
+        settlement_fee = amount(fees.get("settlement"))
+min_required = max(threshold, 2.0 * settlement_fee)
+need = unsettled > min_required if per_hermes is not None else unsettled >= threshold
 triggered = False
 post_status = 0
 post_body = ""
@@ -932,6 +960,9 @@ if need:
     except Exception as exc:
         post_body = str(exc)[:300]
 print(json.dumps({"ok": True, "unsettled": round(unsettled, 9), "threshold": threshold,
+                  "settlement_fee": round(settlement_fee, 9),
+                  "min_required": round(min_required, 9),
+                  "earnings_per_hermes": round(per_hermes, 9) if per_hermes is not None else None,
                   "need_settle": need, "triggered": triggered,
                   "post_status": post_status, "post_body": post_body,
                   "provider_id": provider_id, "hermes_id": hermes_id,

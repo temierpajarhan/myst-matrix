@@ -10,6 +10,8 @@
 //!   Alice re-encrypted by proxies for Bob, without the proxy reading data.
 
 pub mod reversible_distill;
+pub mod symbiosis;
+pub use symbiosis::*;
 
 use std::collections::BTreeSet;
 
@@ -111,6 +113,8 @@ pub fn proof_of_silence(committed: &EpochId, presented: &EpochId) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevocationRegistry {
     slots: BTreeSet<u64>,
+    /// DAG-era epochs absorbed by a syntrophy crossover.
+    digests: BTreeSet<[u8; 32]>,
 }
 
 impl RevocationRegistry {
@@ -124,6 +128,33 @@ impl RevocationRegistry {
 
     pub fn is_revoked(&self, slot: u64) -> bool {
         self.slots.contains(&slot)
+    }
+
+    /// DAG-epoch revocation: absorb one pcd_digest.
+    pub fn absorb_digest(&mut self, digest: [u8; 32]) -> bool {
+        self.digests.insert(digest)
+    }
+
+    pub fn revoke_digest(&mut self, digest: [u8; 32]) -> bool {
+        self.digests.insert(digest)
+    }
+
+    pub fn is_digest_revoked(&self, digest: &[u8; 32]) -> bool {
+        self.digests.contains(digest)
+    }
+
+    pub fn is_absorbed(&self, digest: &[u8; 32]) -> bool {
+        self.digests.contains(digest)
+    }
+
+    pub fn absorb_ancestors(&mut self, ancestors: impl IntoIterator<Item = [u8; 32]>) -> usize {
+        let mut count = 0usize;
+        for digest in ancestors {
+            if self.digests.insert(digest) {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn len(&self) -> usize {

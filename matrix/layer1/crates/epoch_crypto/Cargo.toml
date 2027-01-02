@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 biscuit-auth.workspace = true
 blake3.workspace = true
+ed25519-dalek = "3"
+serde_json.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 serde.workspace = true

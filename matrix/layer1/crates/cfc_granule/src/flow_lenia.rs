@@ -182,6 +182,84 @@ pub struct DgmBranch {
     pub phi: f32,
     /// Multi-factor strategy record: [flavor, distill_depth, bifurcation_eps, shadow_penalty].
     pub strategy: [f32; 4],
+    /// DAG parents: one for mitosis, two for a syntrophy crossover.
+    pub parents: Vec<String>,
+    /// Content digest of this DAG node (BLAKE3 over parent digests + strategy hash).
+    pub pcd_digest: Option<[u8; 32]>,
+    /// Absorbed ancestors (transitive closure) of this branch.
+    pub ancestors: Vec<[u8; 32]>,
+}
+
+/// Directed acyclic graph of embodiment genealogy (Merkle-DAG).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolyGenealogy {
+    nodes: std::collections::BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+}
+
+impl PolyGenealogy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_root(&mut self, digest: [u8; 32]) -> [u8; 32] {
+        self.nodes.entry(digest).or_default();
+        digest
+    }
+
+    /// `BLAKE3(pcd_a || pcd_b || merged_strategy_hash)`.
+    pub fn syntrophy_merge(
+        &mut self,
+        parent_a: [u8; 32],
+        parent_b: [u8; 32],
+        merged_strategy_hash: [u8; 32],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&parent_a);
+        hasher.update(&parent_b);
+        hasher.update(&merged_strategy_hash);
+        let child = *hasher.finalize().as_bytes();
+        let mut ancestors = vec![parent_a, parent_b];
+        if let Some(list) = self.nodes.get(&parent_a) {
+            ancestors.extend(list.iter().copied());
+        }
+        if let Some(list) = self.nodes.get(&parent_b) {
+            ancestors.extend(list.iter().copied());
+        }
+        ancestors.sort();
+        ancestors.dedup();
+        self.nodes.insert(child, ancestors);
+        self.nodes.entry(parent_a).or_default();
+        self.nodes.entry(parent_b).or_default();
+        child
+    }
+
+    pub fn ancestors(&self, digest: &[u8; 32]) -> Vec<[u8; 32]> {
+        self.nodes.get(digest).cloned().unwrap_or_default()
+    }
+
+    pub fn is_ancestor(&self, ancestor: &[u8; 32], descendant: &[u8; 32]) -> bool {
+        ancestor != descendant
+            && self
+                .nodes
+                .get(descendant)
+                .map(|list| list.contains(ancestor))
+                .unwrap_or(false)
+    }
+
+    pub fn casimir_gap_ok(&self, candidate: &[u8; 32], absorbed: &[[u8; 32]]) -> bool {
+        if absorbed.contains(candidate) {
+            return false;
+        }
+        !self.nodes.values().any(|list| list.contains(candidate))
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
 }
 
 /// Archive of novel-but-stable branches.
@@ -189,6 +267,8 @@ pub struct DgmBranch {
 pub struct DgmArchive {
     branches: Vec<DgmBranch>,
     active: usize,
+    genealogy: PolyGenealogy,
+    absorbed: Vec<[u8; 32]>,
 }
 
 /// Deterministic phase shift for AsynchMitosis: phi_i = hash(NODE_ID) mod tau.
@@ -227,8 +307,13 @@ impl DgmArchive {
                 granule_id: None,
                 phi: 0.0,
                 strategy: [0.0, 0.0, 0.55, 0.0],
+                parents: Vec::new(),
+                pcd_digest: None,
+                ancestors: Vec::new(),
             }],
             active: 0,
+            genealogy: PolyGenealogy::new(),
+            absorbed: Vec::new(),
         }
     }
 
@@ -263,6 +348,61 @@ impl DgmArchive {
             branch.epsilon = bifurcation_eps.clamp(0.3, 0.8);
             branch.score = (branch.score - shadow_penalty * 0.1).max(0.0);
         }
+    }
+
+
+    /// Syntrophy crossover of two branches: keeps the superior strategy and
+    /// absorbs both parents in the Casimir Gap.
+    pub fn syntrophy_merge(
+        &mut self,
+        parent_a: [u8; 32],
+        parent_b: [u8; 32],
+        merged_strategy_hash: [u8; 32],
+    ) -> [u8; 32] {
+        let child = self
+            .genealogy
+            .syntrophy_merge(parent_a, parent_b, merged_strategy_hash);
+        let ancestors = self.genealogy.ancestors(&child);
+        for ancestor in &ancestors {
+            if !self.absorbed.contains(ancestor) {
+                self.absorbed.push(*ancestor);
+            }
+        }
+        let parent_name = format!("b{}", self.branches.len());
+        let id = parent_name;
+        let score = self.best().score.max(MIN_SCORE);
+        self.branches.push(DgmBranch {
+            id,
+            parent: Some(self.best().id.clone()),
+            epsilon: 0.55,
+            tau: 12.0,
+            score,
+            novelty: MIN_NOVELTY,
+            granule_id: None,
+            phi: 0.0,
+            strategy: [0.0, 0.0, 0.55, 0.0],
+            parents: vec!["syntrophy_a".to_string(), "syntrophy_b".to_string()],
+            pcd_digest: Some(child),
+            ancestors,
+        });
+        self.active = self.branches.len() - 1;
+        child
+    }
+
+    pub fn genealogy(&self) -> &PolyGenealogy {
+        &self.genealogy
+    }
+
+    pub fn genealogy_mut(&mut self) -> &mut PolyGenealogy {
+        &mut self.genealogy
+    }
+
+    pub fn absorbed_ancestors(&self) -> &[[u8; 32]] {
+        &self.absorbed
+    }
+
+    pub fn casimir_gap_ok(&self, candidate: &[u8; 32]) -> bool {
+        self.genealogy.casimir_gap_ok(candidate, &self.absorbed)
     }
 
     pub fn verify_granule(&self, expected: &str) -> bool {
@@ -317,6 +457,9 @@ impl DgmArchive {
             granule_id: None,
             phi,
             strategy: [0.0, 0.0, (0.45 + 0.1 * novelty).clamp(0.3, 0.8), 0.0],
+            parents: vec![parent.clone()],
+            pcd_digest: None,
+            ancestors: Vec::new(),
         });
         self.active = self.branches.len() - 1;
         Some(self.active)
@@ -469,6 +612,30 @@ mod tests {
         assert_eq!(s[1], 2.0);
         assert_eq!(s[2], 0.6);
         assert_eq!(s[3], 0.1);
+    }
+
+    #[test]
+    fn syntrophy_merge_crossover_rejects_both_ancestors_in_casimir_gap() {
+        let mut archive = DgmArchive::new();
+        let a = [11u8; 32];
+        let b = [77u8; 32];
+        let strategy = [5u8; 32];
+        archive.genealogy_mut().register_root(a);
+        archive.genealogy_mut().register_root(b);
+        let child = archive.syntrophy_merge(a, b, strategy);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&a);
+        hasher.update(&b);
+        hasher.update(&strategy);
+        assert_eq!(child, *hasher.finalize().as_bytes());
+        assert!(archive.genealogy().is_ancestor(&a, &child));
+        assert!(archive.genealogy().is_ancestor(&b, &child));
+        assert!(!archive.casimir_gap_ok(&a));
+        assert!(!archive.casimir_gap_ok(&b));
+        assert!(archive.casimir_gap_ok(&child));
+        assert!(archive.absorbed_ancestors().contains(&a));
+        assert!(archive.absorbed_ancestors().contains(&b));
+        assert!(archive.branches().iter().any(|br| br.pcd_digest == Some(child)));
     }
 
     #[test]

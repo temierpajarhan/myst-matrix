@@ -210,6 +210,25 @@ def _tequilapi_identity_details(base: str, timeout: int = 5) -> dict:
     out["provider_id"] = detail.get("id") or provider_id
     out["hermes_id"] = detail.get("hermes_id") or ""
     out["beneficiary"] = detail.get("beneficiary") or ""
+    # Per-hermes earnings: the settle request sends hermes_ids [hermes_id], so
+    # the claimable amount is the target hermes share, not the total earnings.
+    per_hermes = detail.get("earnings_per_hermes")
+    if isinstance(per_hermes, dict) and per_hermes:
+        parsed = {}
+        for key, entry in per_hermes.items():
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("earnings_tokens") or entry.get("earnings")
+            if isinstance(value, dict):
+                parsed[key] = _myst_amount(value.get("wei"), value)
+            else:
+                parsed[key] = _myst_amount(value)
+        if parsed:
+            out["earnings_per_hermes"] = parsed
+            chosen = out["hermes_id"] if out["hermes_id"] in parsed else max(
+                parsed, key=lambda key: parsed[key])
+            out["hermes_earnings"] = parsed[chosen]
+            out["hermes_earnings_key"] = chosen
     if detail.get("unsettled") is not None:
         out["unsettled"] = _myst_amount(detail.get("unsettled"), detail.get("unsettled_tokens"))
     elif detail.get("unsettled_balance") is not None:
@@ -290,7 +309,24 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
             unstable_key = "identities.earnings"
     provider_id = os.environ.get("MYST_PROVIDER_ID", "") or details.get("provider_id", "")
     hermes_id = os.environ.get("MYST_HERMES_ID", "") or details.get("hermes_id", "")
-    need = unsettled >= threshold
+    # Settlement fee guard: never claim when the fee eats the claim. The hermes
+    # share must exceed max(SETTLE_MIN_MYST, 2 * settlement_fee).
+    fees = _tequilapi_json(base, "/transactor/fees", timeout=timeout)
+    settlement_fee = 0.0
+    if isinstance(fees, dict):
+        tokens = fees.get("settlement_tokens")
+        if isinstance(tokens, dict):
+            settlement_fee = _myst_amount(tokens.get("wei"), tokens)
+        elif fees.get("settlement") is not None:
+            settlement_fee = _myst_amount(fees.get("settlement"))
+    min_required = max(float(threshold), 2.0 * settlement_fee)
+    hermes_earnings = details.get("hermes_earnings") if isinstance(details, dict) else None
+    if hermes_earnings is not None:
+        # Filter on earnings_per_hermes > max(SETTLE_MIN_MYST, 2 * settlement_fee).
+        unsettled = float(hermes_earnings)
+        need = unsettled > min_required
+    else:
+        need = unsettled >= threshold
     triggered = False
     post_status = 0
     post_body = ""
@@ -323,6 +359,11 @@ def pre_handoff_settle_guard(tequilapi_base=None, threshold: float = None,
            "provider_id": provider_id, "hermes_id": hermes_id,
            "settle_endpoint": settle_endpoint,
            "source": unstable_key or "history.entries",
+           "settlement_fee": round(settlement_fee, 9),
+           "min_required": round(min_required, 9),
+           "earnings_per_hermes": (round(float(hermes_earnings), 9)
+                                   if hermes_earnings is not None else None),
+           "hermes_filter": "earnings_per_hermes > max(SETTLE_MIN_MYST, 2 * settlement_fee)",
            "action": "settle_then_pack" if need else "pack_myst_db_below_threshold"}
     if sync_result is not None:
         out["sync_checked"] = True
@@ -1125,7 +1166,7 @@ def free_quota_serial_plan(children, env=None, start: str = None,
 
 
 def auto_swarm_seed_plan(parent: str = "", child: str = "node-02", env=None,
-                         readiness: dict = None) -> dict:
+                         readiness: dict = None, triggered: bool = False) -> dict:
     """Readiness of the automatic serial seed trigger (`swarm-seed -> node-02`).
 
     Funds are read from treasury.settlement_readiness() and the free quota plan
@@ -1166,6 +1207,10 @@ def auto_swarm_seed_plan(parent: str = "", child: str = "node-02", env=None,
         "funds_ready": funds_ready,
         "quota_ready": bool(quota_ready),
         "should_seed": bool(parent and (funds_ready or quota_ready)),
+        "ready": bool(parent and (funds_ready or quota_ready)),
+        "triggered": bool(triggered),
+        "should_trigger": bool(parent and (funds_ready or quota_ready) and not triggered),
+        "auto_seed_latch": "ready && !triggered",
         "required_myst": readiness.get("required_myst"),
         "confirmed_balance_myst": readiness.get("confirmed_balance_myst"),
         "settle_min_myst": _settle_min_myst(env),
@@ -4086,6 +4131,273 @@ def main() -> int:
     orch.run_forever()
     return 0
 
+
+
+# ---------------------------------------------------------------------------
+# Traffic mutations: p99 tail latency guard + service arbitrage (6 services)
+# ---------------------------------------------------------------------------
+
+P99_TAIL_LATENCY_THRESHOLD_MS = 250.0
+
+
+def _p99_of(samples):
+    if not samples:
+        return 0.0
+    xs = sorted(float(x) for x in samples)
+    if len(xs) == 1:
+        return xs[0]
+    # nearest-rank
+    rank = max(1, int(0.99 * len(xs) + 0.999999) - 1)
+    rank = min(rank, len(xs) - 1)
+    return xs[rank]
+
+
+def p99_tail_latency(samples=None, p99_rtt_ms=None, **kw):
+    """Compute p99 RTT from a sample list, or pass through a value."""
+    if p99_rtt_ms is not None:
+        return float(p99_rtt_ms)
+    if samples is None:
+        samples = kw.get("rtt_samples") or kw.get("samples_ms") or []
+    return _p99_of(samples)
+
+
+def p99_tail_latency_guard(p99_rtt_ms=None, d_sessions_dt=0.0, active_sessions=0,
+                            baseline_p99=P99_TAIL_LATENCY_THRESHOLD_MS,
+                            samples=None, **kw):
+    """Asymmetric xenolatency guard: on session growth or p99 spike, move all
+    background metabolism (Nostr, iroh sync, state-bundle) to 0.0 % activity
+    (Proof of Silence), leaving 100 % of the channel to revenue traffic."""
+    if p99_rtt_ms is None:
+        p99_rtt_ms = p99_tail_latency(samples=samples, **kw)
+    p99 = float(p99_rtt_ms or 0.0)
+    ds = float(d_sessions_dt or 0.0)
+    silence = bool(ds > 0 or p99 >= float(baseline_p99 or P99_TAIL_LATENCY_THRESHOLD_MS))
+    return {
+        "p99_rtt_ms": p99,
+        "d_sessions_dt": ds,
+        "active_sessions": _to_int(active_sessions),
+        "baseline_p99_ms": float(baseline_p99 or P99_TAIL_LATENCY_THRESHOLD_MS),
+        "proof_of_silence": silence,
+        "background_activity_pct": 0.0 if silence else 100.0,
+        "revenue_traffic_pct": 100.0,
+        "tasks": [] if silence else ["nostr_publish", "iroh_sync", "state_bundle"],
+    }
+
+
+# aliases
+asymmetric_latency_guard = p99_tail_latency_guard
+p99_asymmetry_guard = p99_tail_latency_guard
+p99_asymmetry = p99_tail_latency_guard
+tail_latency_guard = p99_tail_latency_guard
+xenolatency_guard = p99_tail_latency_guard
+
+
+def background_metabolism(active_sessions=0, p99_rtt_ms=None, d_sessions_dt=0.0,
+                          samples=None, **kw):
+    guard = p99_tail_latency_guard(p99_rtt_ms=p99_rtt_ms, d_sessions_dt=d_sessions_dt,
+                                   active_sessions=active_sessions, samples=samples, **kw)
+    if guard["proof_of_silence"]:
+        return {"proof_of_silence": True, "activity_pct": 0.0,
+                "run_layer1_useful": False, "yield_channel_to": "myst", "tasks": []}
+    return {"proof_of_silence": False, "activity_pct": 100.0,
+            "run_layer1_useful": True, "yield_channel_to": "layer1",
+            "tasks": ["rlnc_recode", "iroh_relay", "flow_lenia_dgm"]}
+
+
+# --- Service arbitrage across the 6 MYST services ---
+
+SERVICE_ARBITRAGE_SERVICES = ("quic_scraping", "scraping", "data_transfer",
+                              "dvpn", "wireguard", "monitoring")
+
+
+def _service_metric_value(item, keys, default=0.0):
+    if not isinstance(item, dict):
+        return default
+    for k in keys:
+        if k in item and item.get(k) is not None:
+            return item.get(k)
+    return default
+
+
+def normalize_service_metrics(data) -> dict:
+    """Normalize various TequilAPI shapes into {service: {myst_per_hour, jitter_impact, stability}}."""
+    out = {s: {"myst_per_hour": 0.0, "jitter_impact": 1.0, "stability": 0.0,
+               "active_sessions": 0} for s in SERVICE_ARBITRAGE_SERVICES}
+    # dict keyed by service
+    if isinstance(data, dict):
+        # maybe {"services": [...]} or {"items": [...]} or {"data": [...]}
+        if "services" in data and isinstance(data["services"], list):
+            data = data["services"]
+        elif "items" in data and isinstance(data["items"], list):
+            data = data["items"]
+        elif "data" in data and isinstance(data["data"], list):
+            data = data["data"]
+        elif "series" in data and isinstance(data["series"], list):
+            data = data["series"]
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("service") or item.get("name") or item.get("id")
+                    or item.get("key"))
+            if name not in out:
+                # allow partial match
+                if name not in SERVICE_ARBITRAGE_SERVICES:
+                    continue
+            svc = name
+            earned = _service_metric_value(item, ("myst_per_hour", "earned_myst_per_hour",
+                                                  "myst_per_hour_value", "earnings_per_hour",
+                                                  "tokens_per_hour", "value", "amount"))
+            jitter = _service_metric_value(item, ("jitter_impact", "jitter", "jitter_ms",
+                                                 "rtt_jitter_ms", "jitter_pct"), 1.0)
+            stability = _service_metric_value(item, ("stability", "uptime", "success_rate",
+                                                    "availability"), 0.0)
+            sessions = _service_metric_value(item, ("active_sessions", "sessions", "count"), 0)
+            out[svc]["myst_per_hour"] = _to_float(earned, 0.0)
+            out[svc]["jitter_impact"] = max(1e-9, _to_float(jitter, 1.0))
+            out[svc]["stability"] = _to_float(stability, 0.0)
+            out[svc]["active_sessions"] = _to_int(sessions)
+            # if earnings provided as total, keep as is
+        return out
+    # MystNodes service-earnings style: {<service>_tokens: {wei/ether/human}, total_<service>_tokens: ...}
+    if isinstance(data, dict):
+        for svc in SERVICE_ARBITRAGE_SERVICES:
+            key = svc + "_tokens"
+            if key in data and isinstance(data[key], dict):
+                tok = data[key]
+                earned = 0.0
+                if tok.get("wei") not in (None, ""):
+                    earned = _to_float(tok.get("wei"), 0.0) / 1e18
+                elif tok.get("ether") not in (None, ""):
+                    earned = _to_float(tok.get("ether"), 0.0)
+                elif tok.get("human") not in (None, ""):
+                    earned = _to_float(tok.get("human"), 0.0)
+                out[svc]["myst_per_hour"] = earned
+            # total_ variant fallback (lifetime) - keep as additional signal only
+        # also handle nested dict keyed by service
+        for svc in SERVICE_ARBITRAGE_SERVICES:
+            if svc in data and isinstance(data[svc], dict):
+                item = data[svc]
+                out[svc]["myst_per_hour"] = _to_float(_service_metric_value(item, ("myst_per_hour", "earned_myst_per_hour", "value")), 0.0)
+                out[svc]["jitter_impact"] = max(1e-9, _to_float(_service_metric_value(item, ("jitter_impact", "jitter", "jitter_ms"), 1.0), 1.0))
+                out[svc]["stability"] = _to_float(_service_metric_value(item, ("stability", "uptime", "success_rate"), 0.0), 0.0)
+                out[svc]["active_sessions"] = _to_int(_service_metric_value(item, ("active_sessions", "sessions", "count"), 0))
+    return out
+
+
+def service_arbitrage(service_data=None, tequilapi_base=None, timeout=5, **kw):
+    """Collect per-service earnings/stability for the 6 MYST services and rank
+    them by MYST_per_hour / jitter_impact. Returns a DGM-archive style rating."""
+    if service_data is None and tequilapi_base is not None:
+        base = (tequilapi_base or os.environ.get("TEQUILAPI", "http://127.0.0.1:4050")).rstrip("/")
+        service_data = None
+        for path_ in ("/node/provider/service-earnings", "/node/provider/service-earnings?range=1d",
+                      "/node/provider/services", "/services"):
+            d = _tequilapi_json(base, path_, timeout=timeout)
+            if d is not None:
+                service_data = d
+                break
+    metrics = normalize_service_metrics(service_data if service_data is not None else {})
+    # attach score
+    for svc, m in metrics.items():
+        m["score"] = m["myst_per_hour"] / max(m["jitter_impact"], 1e-9)
+        m["myst_per_hour_per_jitter"] = m["score"]
+    ranked = sorted(metrics.items(), key=lambda kv: kv[1]["score"], reverse=True)
+    ranking = []
+    for idx, (svc, m) in enumerate(ranked, start=1):
+        ranking.append({"rank": idx, "service": svc, "score": round(m["score"], 6),
+                        "myst_per_hour": m["myst_per_hour"],
+                        "jitter_impact": m["jitter_impact"],
+                        "stability": m["stability"]})
+    top = ranking[0]["service"] if ranking else None
+    return {
+        "ok": True,
+        "services": list(SERVICE_ARBITRAGE_SERVICES),
+        "metrics": metrics,
+        "service_metrics": metrics,
+        "per_service": metrics,
+        "ranking": ranking,
+        "ranked": ranking,
+        "service_ranking": ranking,
+        "dgm_archive": ranking,
+        "top_service": top,
+        "best_service": top,
+        "priority_service": top,
+    }
+
+
+# aliases
+service_arbitrage_ranking = service_arbitrage
+collect_service_earnings = service_arbitrage
+service_earnings = service_arbitrage
+service_earnings_breakdown = service_arbitrage
+myst_service_arbitrage = service_arbitrage
+arbitrage_services = service_arbitrage
+
+
+class FeedEncoder:
+    """Python mirror of the Rust FeedEncoder (Layer 0 sensors -> F)."""
+    def __init__(self, rtt_jitter_ms=0.0):
+        self.rtt_jitter_ms = float(rtt_jitter_ms or 0.0)
+
+    def encode(self, metrics=None, service_data=None, **kw):
+        metrics = metrics or {}
+        p99 = kw.get("p99_rtt_ms")
+        ds = kw.get("d_sessions_dt", 0.0)
+        guard = p99_tail_latency_guard(p99_rtt_ms=p99, d_sessions_dt=ds,
+                                       samples=kw.get("samples"))
+        arb = None
+        if service_data is not None or kw.get("tequilapi_base") is not None:
+            arb = service_arbitrage(service_data=service_data,
+                                    tequilapi_base=kw.get("tequilapi_base"))
+        return {"feed": metrics, "p99_guard": guard, "service_arbitrage": arb,
+                "rtt_jitter_ms": self.rtt_jitter_ms}
+
+
+class DgmArchive:
+    """Python mirror of the Rust DgmArchive: keeps service ranking."""
+    def __init__(self):
+        self.entries = []
+        self.service_ranking = []
+
+    def record(self, ranking):
+        self.entries.append(ranking)
+        if isinstance(ranking, dict):
+            self.service_ranking = ranking.get("ranking") or ranking.get("dgm_archive") or []
+        elif isinstance(ranking, list):
+            self.service_ranking = ranking
+        return self.service_ranking
+
+    def record_service_ranking(self, *a, **kw):
+        data = kw.get("service_data") or (a[0] if a else None)
+        base = kw.get("tequilapi_base")
+        ranking = service_arbitrage(service_data=data, tequilapi_base=base)
+        return self.record(ranking)
+
+    def ranking(self):
+        return self.service_ranking
+
+
+# --- Settle diagnostics helper ---
+
+def settle_diagnostics(tequilapi_base=None, timeout=5):
+    base = (tequilapi_base or os.environ.get("TEQUILAPI", "http://127.0.0.1:4050")).rstrip("/")
+    ids = _tequilapi_json(base, "/identities", timeout=timeout)
+    provider_id = ""
+    items = ids.get("identities") if isinstance(ids, dict) else ids
+    if isinstance(items, list) and items:
+        first = items[0]
+        provider_id = first.get("id") if isinstance(first, dict) else first
+    identity = _tequilapi_json(base, f"/identities/{provider_id}", timeout=timeout) if provider_id else None
+    fees = _tequilapi_json(base, "/transactor/fees", timeout=timeout)
+    history = _tequilapi_json(base, "/transactor/settle/history", timeout=timeout)
+    return {"ok": True, "base": base, "provider_id": provider_id,
+            "fees": fees, "identity": identity, "history": history,
+            "transactor_fees": fees, "earnings_per_hermes": identity}
+
+
+transactor_diagnostics = settle_diagnostics
+settle_diagnostic = settle_diagnostics
 
 if __name__ == "__main__":
     sys.exit(main())

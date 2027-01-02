@@ -164,6 +164,29 @@ function probeOcean() {
   return { ok: false, url: null };
 }
 
+// DNS tail monitoring: measure actual resolve time for key domains.
+function probeDns() {
+  const r = run("python3", ["-c", "import sys,json; sys.path.insert(0,'matrix'); import probe; print(json.dumps(probe.dns_resolve_times()))"], { timeout: 10000 });
+  try { return JSON.parse(r.out || "{}"); } catch { return {}; }
+}
+
+// p99 tail latency + session velocity (d_sessions/dt) for Proof of Silence.
+const RTT_SAMPLES = [];
+function recordRtt(ms) { RTT_SAMPLES.push(Number(ms)||0); if (RTT_SAMPLES.length > 200) RTT_SAMPLES.shift(); }
+function p99Rtt() {
+  if (!RTT_SAMPLES.length) return 0;
+  const xs = [...RTT_SAMPLES].sort((a,b)=>a-b);
+  const idx = Math.min(xs.length-1, Math.max(0, Math.ceil(0.99*xs.length)-1));
+  return xs[idx];
+}
+function sessionDelta(prev, curr) { return (Number(curr)||0) - (Number(prev)||0); }
+function proofOfSilence(activeSessions, p99, dSessionsDt) {
+  const silence = (dSessionsDt > 0) || (p99 >= 250);
+  return { proof_of_silence: silence, background_activity_pct: silence ? 0.0 : 100.0,
+           revenue_traffic_pct: 100.0, p99_rtt_ms: p99, d_sessions_dt: dSessionsDt,
+           active_sessions: activeSessions };
+}
+
 function runSwarmTick(state) {
   const bridge = ensureLayer1();
   if (!bridge) {
@@ -172,6 +195,7 @@ function runSwarmTick(state) {
   }
   const nodeId = state.myst?.identity || "local-node";
   const rpc = probeRpc();
+  recordRtt(rpc.rtt_ms);
   const ocean = probeOcean();
   const input = JSON.stringify({
     myst_quality: state.myst?.identity ? 1 : 0,

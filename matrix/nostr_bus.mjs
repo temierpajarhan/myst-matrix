@@ -79,6 +79,51 @@ function verify(pxHex, msg32, sigHex) {
   } catch { return false; }
 }
 
+// Ed25519 verification for SubjectPassport (Node crypto, no deps).
+const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
+function verifyEd25519(pubHex, msg, sigHex) {
+  try {
+    if (!/^[0-9a-fA-F]{64}$/.test(pubHex) || !/^[0-9a-fA-F]{128}$/.test(sigHex)) return false;
+    const key = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI, Buffer.from(pubHex, 'hex')]), format: 'der', type: 'spki' });
+    return crypto.verify(null, Buffer.from(msg), key, Buffer.from(sigHex, 'hex'));
+  } catch { return false; }
+}
+function actCanonical(a) {
+  const at = Buffer.alloc(8); at.writeBigUInt64BE(BigInt(a.at || 0));
+  return Buffer.concat([
+    Buffer.from('layer1/act/v1|'), Buffer.from(String(a.kind || '')), Buffer.from('|'),
+    Buffer.from(String(a.subject_id || '')), Buffer.from('|'), at,
+    Buffer.from(String(a.payload_hash || ''), 'hex'),
+  ]);
+}
+function passportCanonical(doc) {
+  const gen = Buffer.alloc(8); gen.writeBigUInt64BE(BigInt(doc.gen || 0));
+  const hexBuf = (s) => Buffer.from(String(s || ''), 'hex');
+  const sp = doc.subject_pubkey || {};
+  const parts = [
+    Buffer.from('layer1/subject-passport/v1|'), Buffer.from(String(doc.subject_id || '')), Buffer.from('|'),
+    hexBuf(sp.iroh_ed25519), Buffer.from('|'),
+    Buffer.from(String(sp.nostr_secp256k1 || '')), Buffer.from('|'),
+    Buffer.from(String(sp.biscuit_root || '')), Buffer.from('|'),
+    hexBuf(doc.pcd_digest), Buffer.from('|'), gen, Buffer.from('|'),
+    Buffer.from(String(doc.ergonomic_profile || '')),
+  ];
+  for (const texture of (doc.active_textures || [])) { parts.push(Buffer.from('|'), Buffer.from(String(texture))); }
+  for (const act of (doc.live_acts || [])) { parts.push(Buffer.from(';'), actCanonical(act)); }
+  return Buffer.concat(parts);
+}
+function verifyPassport(doc) {
+  try {
+    if (!doc || doc.schema !== 'subject-passport/v1') return false;
+    const pub = String(doc.signing_pubkey || '');
+    if (!verifyEd25519(pub, passportCanonical(doc), String(doc.signature || ''))) return false;
+    for (const act of (doc.live_acts || [])) {
+      if (!verifyEd25519(pub, actCanonical(act), String(act.signature || ''))) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 function identity() {
   const sk = process.env.STATE_KEY;
   if (!sk) throw new Error('STATE_KEY missing');
@@ -152,6 +197,19 @@ async function publish(args) {
   process.exitCode = ok ? 0 : 1;
 }
 
+async function publishPassport(args) {
+  if (!args.file) throw new Error('--file <passport.json> is required');
+  const doc = JSON.parse(fs.readFileSync(args.file, 'utf8'));
+  if (!verifyPassport(doc)) throw new Error('subject-passport signature invalid');
+  const d = args.d || 'subject-passport';
+  const tags = args.tags.slice();
+  for (const kv of [
+    ['schema', doc.schema], ['subject_id', doc.subject_id], ['pcd_digest', doc.pcd_digest],
+    ['signing_pubkey', doc.signing_pubkey], ['gen', doc.gen], ['ergonomic_profile', doc.ergonomic_profile],
+  ]) tags.push([kv[0], String(kv[1])]);
+  await publish({ ...args, d, tags, content: JSON.stringify(doc) });
+}
+
 async function waitEvent(args) {
   const id = identity();
   const kind = Number(args.kind || 30078);
@@ -166,11 +224,11 @@ async function waitEvent(args) {
     const dtag = (ev.tags || []).find((t) => t[0] === 'd');
     if (!dtag || dtag[1] !== args.d) return false;
     if (expect && !ev.content.includes(expect)) return false;
+    let doc = null;
+    try { doc = JSON.parse(ev.content); } catch {}
+    if (doc && doc.schema === 'subject-passport/v1' && !verifyPassport(doc)) return false;
     if (where.length === 2 && where[0]) {
-      try {
-        const doc = JSON.parse(ev.content);
-        if (String(doc[where[0]]) !== where[1]) return false;
-      } catch { return false; }
+      if (!doc || String(doc[where[0]]) !== where[1]) return false;
     }
     return true;
   };
@@ -229,7 +287,8 @@ const cmd = args._[0] || args.cmd;
 try {
   if (cmd === 'pub' || cmd === 'publish') await publish(args);
   else if (cmd === 'wait' || cmd === 'get') await waitEvent(args);
-  else { console.error('usage: nostr_bus.mjs pub|wait ...'); process.exitCode = 2; }
+  else if (cmd === 'passport' || cmd === 'publish-passport') await publishPassport(args);
+  else { console.error('usage: nostr_bus.mjs pub|wait|passport ...'); process.exitCode = 2; }
 } catch (exc) {
   console.error('NOSTR_ERROR ' + (exc && exc.stack || exc));
   process.exitCode = 1;

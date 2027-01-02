@@ -19,6 +19,7 @@ mod dialectica_node;
 mod lineage;
 mod organism;
 mod swarm_node;
+mod symbiosis_cli;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -387,6 +388,10 @@ fn main() -> Result<()> {
         }
         "iroh-serve" | "iroh_serve" => op_iroh_serve(&args),
         "iroh-recv" | "iroh_recv" => op_iroh_recv(&args),
+        "symbiotic-binding" | "symbiotic_binding" => symbiosis_cli::op_symbiotic_binding(&args),
+        "syntrophy-merge" | "syntrophy_merge" => symbiosis_cli::op_syntrophy_merge(&args),
+        "ergonomic-profile" | "ergonomic_profile" => symbiosis_cli::op_ergonomic_profile(&args),
+        "subject-passport" | "subject_passport" => symbiosis_cli::op_subject_passport(&args),
         "all" => (|| {
             let mut out = serde_json::Map::new();
             out.insert("rlnc".into(), op_rlnc(&args)?);

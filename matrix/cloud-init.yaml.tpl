@@ -7,6 +7,7 @@ packages:
   - docker.io
   - curl
   - iptables-persistent
+  - dnsmasq
 debconf_selections:
   iptables-persistent: iptables-persistent/autosave_v4 boolean true
   iptables-persistent: iptables-persistent/autosave_v6 boolean true
@@ -67,6 +68,17 @@ write_files:
     content: |
       BITPING_EMAIL=${bitping_email}
       BITPING_PASSWORD=${bitping_password}
+  # Lightweight local caching DNS resolver (127.0.0.1) for DNS tail acceleration.
+  - path: /etc/dnsmasq.d/myst-cache.conf
+    permissions: '0644'
+    owner: root:root
+    content: |
+      listen-address=127.0.0.1
+      bind-interfaces
+      cache-size=1000
+      no-resolv
+      server=1.1.1.1
+      server=8.8.8.8
 runcmd:
   # Kernel/network tuning for WireGuard + QUIC and Quality Oracle UDP buffers.
   - sysctl -w net.core.rmem_max=26214400
@@ -75,6 +87,7 @@ runcmd:
   - modprobe tcp_bbr || true
   - sysctl -w net.ipv4.tcp_congestion_control=bbr
   - systemctl enable --now docker
+  - systemctl enable --now dnsmasq || true
   # Shared RAM-backed root for all streams: myst state + ocean db + urnetwork jwt + logs.
   - mkdir -p /run/myst-tmpfs/myst /run/myst-tmpfs/ocean-db /run/myst-tmpfs/urnetwork /run/myst-tmpfs/bitping
   - mount -t tmpfs -o size=${tmpfs_size},mode=0700,exec tmpfs /run/myst-tmpfs || true

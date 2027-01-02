@@ -96,6 +96,78 @@ function isProviderError(body: string): boolean {
   }
 }
 
+function hexToBytes(hex: string): Uint8Array | null {
+  if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function actCanonical(act: Record<string, unknown>): Uint8Array {
+  const enc = new TextEncoder();
+  const at = new Uint8Array(8);
+  new DataView(at.buffer).setBigUint64(0, BigInt(Number(act.at || 0)), false);
+  const parts = [
+    enc.encode("layer1/act/v1|"), enc.encode(String(act.kind || "")), enc.encode("|"),
+    enc.encode(String(act.subject_id || "")), enc.encode("|"), at,
+    hexToBytes(String(act.payload_hash || "")) || new Uint8Array(0),
+  ];
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
+}
+
+function passportCanonical(doc: Record<string, unknown>): Uint8Array {
+  const enc = new TextEncoder();
+  const gen = new Uint8Array(8);
+  new DataView(gen.buffer).setBigUint64(0, BigInt(Number(doc.gen || 0)), false);
+  const sp = (doc.subject_pubkey || {}) as Record<string, unknown>;
+  const parts: Uint8Array[] = [
+    enc.encode("layer1/subject-passport/v1|"), enc.encode(String(doc.subject_id || "")), enc.encode("|"),
+    hexToBytes(String(sp.iroh_ed25519 || "")) || new Uint8Array(0), enc.encode("|"),
+    enc.encode(String(sp.nostr_secp256k1 || "")), enc.encode("|"),
+    enc.encode(String(sp.biscuit_root || "")), enc.encode("|"),
+    hexToBytes(String(doc.pcd_digest || "")) || new Uint8Array(0), enc.encode("|"), gen, enc.encode("|"),
+    enc.encode(String(doc.ergonomic_profile || "")),
+  ];
+  for (const texture of (doc.active_textures as unknown[] || [])) {
+    parts.push(enc.encode("|"), enc.encode(String(texture)));
+  }
+  for (const act of (doc.live_acts as Record<string, unknown>[] || [])) {
+    parts.push(enc.encode(";"), actCanonical(act));
+  }
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
+}
+
+export async function verifyPassport(doc: unknown): Promise<boolean> {
+  try {
+    if (!doc || typeof doc !== "object") return false;
+    const value = doc as Record<string, unknown>;
+    if (value.schema !== "subject-passport/v1") return false;
+    const pub = hexToBytes(String(value.signing_pubkey || ""));
+    const sig = hexToBytes(String(value.signature || ""));
+    if (!pub || !sig || pub.length !== 32 || sig.length !== 64) return false;
+    const key = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify({ name: "Ed25519" }, key, sig, passportCanonical(value));
+    if (!ok) return false;
+    for (const act of ((value.live_acts as Record<string, unknown>[]) || [])) {
+      const actSig = hexToBytes(String(act.signature || ""));
+      if (!actSig || actSig.length !== 64) return false;
+      const actOk = await crypto.subtle.verify({ name: "Ed25519" }, key, actSig, actCanonical(act));
+      if (!actOk) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function authorized(request: Request, env: Env): boolean {
   const token = (env.ACTOR_AUTH_TOKEN || "").trim();
   if (!token) return true;
@@ -258,6 +330,7 @@ export class MetaActor implements DurableObject {
         capsule: this.getJson<unknown>("capsule", null),
         pulse: this.getJson<unknown>("pulse", null),
         bus_pointers: this.getJson<BusPointers>("bus_pointers", {}),
+        passport: this.getJson<unknown>("passport", null),
         step: this.getJson<number>("step", 0),
         lastStepAt: this.getJson<number>("lastStepAt", 0),
       });
@@ -320,6 +393,26 @@ export class MetaActor implements DurableObject {
         },
       };
       return reanimate(this.env, request.headers, store);
+    }
+
+    // Subject passport (multi-texture subjectivity, Ed25519 signed).
+    if (request.method === "GET" && path === "/passport") {
+      return json({ gen: this.currentGen(), passport: this.getJson<unknown>("passport", null) });
+    }
+    if (request.method === "POST" && path === "/passport") {
+      if (!authorized(request, this.env)) return json({ error: "unauthorized" }, 401);
+      let doc: Record<string, unknown>;
+      try {
+        doc = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return json({ error: "invalid json" }, 400);
+      }
+      const valid = await verifyPassport(doc);
+      if (!valid) return json({ error: "invalid_passport_signature" }, 400);
+      const stored = { ...doc, storedAt: Date.now() };
+      this.setJson("passport", stored);
+      return json({ ok: true, subject_id: doc.subject_id, pcd_digest: doc.pcd_digest,
+        live_acts: Array.isArray(doc.live_acts) ? doc.live_acts.length : 0 });
     }
 
     // Bus pointers (telegram / nostr / arweave) of the latest generation.

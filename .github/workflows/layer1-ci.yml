@@ -151,6 +151,39 @@ jobs:
           cargo test -p epoch_crypto reversible_distill --release -- --nocapture
           cargo test -p cfc_granule --features host --release -- granule_content_address --nocapture
 
+      - name: "cargo test (symbiosis: SymbioticBinding, PolyGenealogy syntrophy DAG, SubjectPassport, ErgonomicProfile)"
+        run: |
+          cargo test -p epoch_crypto symbiosis --release -- --nocapture
+          cargo test -p epoch_crypto subject_passport --release -- --nocapture
+          cargo test -p cfc_granule syntrophy --release -- --nocapture
+          cargo test -p cfc_granule casimir_gap --release -- --nocapture
+          cargo test -p cfc_granule ergonomic --release -- --nocapture
+
+      - name: layer1-bridge --op symbiotic-binding / syntrophy-merge / ergonomic-profile / subject-passport
+        run: |
+          ./target/release/layer1-bridge --op ergonomic-profile --env '{"native_host":true}'
+          ./target/release/layer1-bridge --op ergonomic-profile --env '{"edge_isolate":true}'
+          ./target/release/layer1-bridge --op symbiotic-binding --subject-id subject-ci --shadow-texture memory --shadow-penalty 0.4
+          ./target/release/layer1-bridge --op syntrophy-merge \
+            --parent-a 0101010101010101010101010101010101010101010101010101010101010101 \
+            --parent-b 0202020202020202020202020202020202020202020202020202020202020202 \
+            --strategy 0303030303030303030303030303030303030303030303030303030303030303
+          ./target/release/layer1-bridge --op subject-passport --subject-id subject-ci --gen 1 \
+            --pcd-text state-bundle-ci --textures traffic,nerve --ergonomic Native-Host \
+            --out "$RUNNER_TEMP/subject-passport.json"
+          ./target/release/layer1-bridge --op subject-passport --verify-file "$RUNNER_TEMP/subject-passport.json"
+          # Tampered passport must fail verification.
+          python3 - "$RUNNER_TEMP/subject-passport.json" <<'PY'
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          p["pcd_digest"] = "00" * 32
+          json.dump(p, open(sys.argv[1] + ".bad", "w"))
+          PY
+          if ./target/release/layer1-bridge --op subject-passport --verify-file "$RUNNER_TEMP/subject-passport.json.bad"; then
+            echo "tampered passport must not verify" >&2; exit 1
+          fi
+          echo "SUBJECT_PASSPORT_VERIFY_OK"
+
       - name: layer1-bridge --op dialectica (live CLI)
         run: |
           ./target/release/layer1-bridge --op dialectica --text "phenotype-bytes-for-dialectica" --gen 7
