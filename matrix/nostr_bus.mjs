@@ -206,7 +206,7 @@ async function publishPassport(args) {
   for (const kv of [
     ['schema', doc.schema], ['subject_id', doc.subject_id], ['pcd_digest', doc.pcd_digest],
     ['signing_pubkey', doc.signing_pubkey], ['gen', doc.gen], ['ergonomic_profile', doc.ergonomic_profile],
-  ]) tags.push([kv[0], String(kv[1])]);
+  ]) tags.push(`${kv[0]}=${kv[1]}`);
   await publish({ ...args, d, tags, content: JSON.stringify(doc) });
 }
 
